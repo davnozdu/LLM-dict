@@ -163,6 +163,50 @@ unsafe fn read_nsstring(ptr: *mut AnyObject) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Делает окно настроек непрозрачным или снова прозрачным.
+///
+/// Окно создаётся прозрачным, потому что режим смешивания поверхности
+/// выбирается один раз, при её создании: без этого список из буфера не смог
+/// бы стать полупрозрачной плашкой. Обратная сторона видна в обычном виде —
+/// AppKit рисует заголовок окна без фона, и в нём просвечивает рабочий стол.
+/// Поэтому непрозрачность включается обратно сразу после старта и после
+/// закрытия списка, а выключается только на время списка.
+pub fn set_window_opaque(opaque: bool) {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        if app.is_null() {
+            return;
+        }
+        let windows: *mut AnyObject = msg_send![app, windows];
+        if windows.is_null() {
+            return;
+        }
+        let count: usize = msg_send![windows, count];
+        for index in 0..count {
+            let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+            if window.is_null() {
+                continue;
+            }
+            // Окно опознаётся по заголовку: плашка у курсора — своё окно без
+            // имени, и трогать его не нужно.
+            let title = read_nsstring(msg_send![window, title]);
+            if title.as_deref() != Some("LLM-dict") {
+                continue;
+            }
+            let _: () = msg_send![window, setOpaque: opaque];
+            let color: *mut AnyObject = if opaque {
+                msg_send![class!(NSColor), windowBackgroundColor]
+            } else {
+                msg_send![class!(NSColor), clearColor]
+            };
+            if !color.is_null() {
+                let _: () = msg_send![window, setBackgroundColor: color];
+            }
+            return;
+        }
+    });
+}
+
 /// Программа, которая сейчас впереди.
 #[derive(Debug, Clone, Default)]
 pub struct FrontmostApp {

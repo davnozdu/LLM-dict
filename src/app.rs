@@ -265,6 +265,10 @@ impl App {
         let waker = Arc::clone(&shared);
         macos::watch_dock_reopen(Box::new(move || waker.wake_ui()));
 
+        // Окно создано прозрачным (см. `macos::set_window_opaque`) — в обычном
+        // виде возвращаем ему плотный фон, иначе заголовок просвечивает.
+        macos::set_window_opaque(true);
+
         Self {
             saved_cfg: cfg.clone(),
             config_writer: crate::config_writer::Writer::new(),
@@ -2153,6 +2157,8 @@ impl App {
         self.picker_focused = false;
 
         let size = self.picker_size();
+        // Список — полупрозрачная плашка, поэтому окно снова прозрачное.
+        macos::set_window_opaque(false);
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
@@ -2197,6 +2203,7 @@ impl App {
         self.picker = false;
         self.picker_closed = Instant::now();
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        macos::set_window_opaque(true);
         // Обычный вид возвращаем сразу, пока окно скрыто: иначе настройки,
         // открытые из трея, показались бы плашкой без рамки поверх всего.
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
