@@ -22,9 +22,9 @@ pub enum Engine {
     /// сбросив заодно всё остальное. Такие конфиги молча переезжают сюда.
     #[serde(alias = "Whisper")]
     Parakeet,
-    /// GigaAM v3 e2e CTC и RNN-T через ONNX Runtime: только русский и английский,
-    /// зато на русском заметно точнее Parakeet и сам расставляет знаки
-    /// препинания. Считается своим кодом — см. `gigaam.rs`.
+    /// GigaAM v3 и v4 (e2e CTC и RNN-T) через ONNX Runtime: только русский и
+    /// английский, зато на русском заметно точнее Parakeet и сам расставляет
+    /// знаки препинания. Считается своим кодом — см. `gigaam.rs`.
     GigaAm,
     /// Локальная языковая модель через llama.cpp. Не распознаёт речь —
     /// обрабатывает уже распознанный текст, поэтому в списке движков
@@ -207,6 +207,62 @@ pub static CATALOG: &[ModelSpec] = &[
             },
         ],
     },
+    // GigaAM v4: тот же движок и те же интерфейсы ONNX, что у v3, поэтому в
+    // коде хватает определения версии по именам файлов (см. `gigaam::Files`).
+    // Отдельная запись, а не замена v3: установленной модель считается по
+    // размерам файлов, и у уже скачанных v3 они не совпадают с новыми.
+    ModelSpec {
+        id: "gigaam-v4-e2e-rnnt-int8",
+        engine: Engine::GigaAm,
+        title: "GigaAM v4 e2e RNN-T (int8)",
+        note: "Новое поколение: пунктуация, заглавные и числа от самой модели. \
+               По замерам разработчиков заметно точнее v3 на живой речи \
+               (среднее 5.99% против 9.51%). Считает быстрее, чем v3 RNN-T.",
+        files: &[
+            ModelFile {
+                name: crate::gigaam::V4_RNNT_ENCODER_FILE,
+                url: concat!(
+                    "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/main",
+                    "/v4_rnnt_encoder.int8.onnx"
+                ),
+                size: 246_558_713,
+            },
+            ModelFile {
+                name: crate::gigaam::V4_RNNT_DECODER_FILE,
+                url: concat!(
+                    "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/main",
+                    "/v4_rnnt_e2e_decoder.int8.onnx"
+                ),
+                size: 2_156_586,
+            },
+            ModelFile {
+                name: crate::gigaam::V4_RNNT_JOINT_FILE,
+                url: concat!(
+                    "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/main",
+                    "/v4_rnnt_e2e_joint.int8.onnx"
+                ),
+                size: 695_687,
+            },
+            ModelFile {
+                name: crate::gigaam::V4_RNNT_VOCAB_FILE,
+                url: concat!(
+                    "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/main",
+                    "/v4_rnnt_e2e_vocab.txt"
+                ),
+                size: 9_982,
+            },
+            // Без него декодер ограничился бы тремя токенами на кадр вместо
+            // десяти и терял бы слова на длинных фразах.
+            ModelFile {
+                name: crate::gigaam::CONFIG_FILE,
+                url: concat!(
+                    "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/main",
+                    "/config.json"
+                ),
+                size: 136,
+            },
+        ],
+    },
     ModelSpec {
         id: "parakeet-tdt-0.6b-v3-int8",
         engine: Engine::Parakeet,
@@ -234,6 +290,64 @@ pub static CATALOG: &[ModelSpec] = &[
                 name: "vocab.txt",
                 url: concat!(
                     "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main",
+                    "/vocab.txt"
+                ),
+                size: 93_939,
+            },
+        ],
+    },
+    // Fluid Speech Pro — та же архитектура, что у Parakeet TDT v3 (FastConformer),
+    // и тот же словарь: `vocab.txt` совпадает с истюпаковским байт в байт,
+    // поэтому своего кода движок не требует, хватает записи в каталоге.
+    //
+    // Веса лежат отдельными файлами `.data` — это выгрузка ONNX Runtime с
+    // внешними данными. Среда выполнения подхватывает их сама, если файлы
+    // лежат рядом с графом модели, поэтому в списке они есть: без них
+    // `encoder-model.int8.onnx` весит один мегабайт и не работает.
+    ModelSpec {
+        id: "fluid-speech-pro-int8",
+        engine: Engine::Parakeet,
+        title: "Fluid Speech Pro 0.6B (int8)",
+        note: "Свежая модель того же движка: на чешском и английском в среднем \
+               на 15–20% меньше ошибок, чем у Parakeet v3, и так же 25 языков \
+               с автоопределением. Русский знает хуже GigaAM. Весит больше.",
+        files: &[
+            ModelFile {
+                name: "encoder-model.int8.onnx",
+                url: concat!(
+                    "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/resolve/main",
+                    "/encoder-model.int8.onnx"
+                ),
+                size: 955_592,
+            },
+            ModelFile {
+                name: "encoder-model.int8.onnx.data",
+                url: concat!(
+                    "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/resolve/main",
+                    "/encoder-model.int8.onnx.data"
+                ),
+                size: 745_971_712,
+            },
+            ModelFile {
+                name: "decoder_joint-model.int8.onnx",
+                url: concat!(
+                    "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/resolve/main",
+                    "/decoder_joint-model.int8.onnx"
+                ),
+                size: 8_586,
+            },
+            ModelFile {
+                name: "decoder_joint-model.int8.onnx.data",
+                url: concat!(
+                    "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/resolve/main",
+                    "/decoder_joint-model.int8.onnx.data"
+                ),
+                size: 53_817_344,
+            },
+            ModelFile {
+                name: "vocab.txt",
+                url: concat!(
+                    "https://huggingface.co/FluidVoice-Labs/fluid-speech-pro-onnx/resolve/main",
                     "/vocab.txt"
                 ),
                 size: 93_939,
@@ -505,10 +619,48 @@ mod tests {
         }
     }
 
+    /// v4 отличается от v3 только именами файлов, и каталог должен содержать
+    /// ровно то, что ищет `gigaam::Files`, — вместе с `config.json`, из
+    /// которого берётся ограничение декодера.
+    #[test]
+    fn каталог_v4_содержит_все_файлы_движка() {
+        let spec = find("gigaam-v4-e2e-rnnt-int8").expect("модели нет в каталоге");
+        assert_eq!(spec.engine, Engine::GigaAm);
+        let names: Vec<&str> = spec.files.iter().map(|f| f.name).collect();
+        for name in [
+            crate::gigaam::V4_RNNT_ENCODER_FILE,
+            crate::gigaam::V4_RNNT_DECODER_FILE,
+            crate::gigaam::V4_RNNT_JOINT_FILE,
+            crate::gigaam::V4_RNNT_VOCAB_FILE,
+            crate::gigaam::CONFIG_FILE,
+        ] {
+            assert!(names.contains(&name), "в каталоге нет {name}");
+        }
+    }
+
     #[test]
     fn паракит_читается_как_прежде() {
         let engine: Engine = serde_json::from_str("\"Parakeet\"").unwrap();
         assert_eq!(engine, Engine::Parakeet);
+    }
+
+    /// Fluid Speech Pro грузится тем же `parakeet_rs::ParakeetTDT`, а он ищет в
+    /// папке ровно эти имена. Внешние `.data` обязательны: без них граф весит
+    /// килобайты и сессия не создаётся.
+    #[test]
+    fn каталог_fluid_содержит_файлы_движка_parakeet() {
+        let spec = find("fluid-speech-pro-int8").expect("модели нет в каталоге");
+        assert_eq!(spec.engine, Engine::Parakeet);
+        let names: Vec<&str> = spec.files.iter().map(|f| f.name).collect();
+        for name in [
+            "encoder-model.int8.onnx",
+            "encoder-model.int8.onnx.data",
+            "decoder_joint-model.int8.onnx",
+            "decoder_joint-model.int8.onnx.data",
+            "vocab.txt",
+        ] {
+            assert!(names.contains(&name), "в каталоге нет {name}");
+        }
     }
 
     /// Идентификаторы в каталоге уникальны: по ним ищется папка модели,

@@ -1,8 +1,13 @@
-//! Локальное распознавание GigaAM v3 e2e CTC и RNN-T через ONNX Runtime.
+//! Локальное распознавание GigaAM v3 и v4 (e2e CTC и RNN-T) через ONNX Runtime.
 //!
 //! Модель отдаёт сразу оформленный текст: с пунктуацией, заглавными буквами
 //! и числами цифрами. Отдельного прохода языковой моделью ради знаков
 //! препинания она не требует.
+//!
+//! Версии отличаются только именами файлов и ограничением декодера, которое
+//! лежит в `config.json`: у v3 три токена на кадр, у v4 десять. Интерфейсы
+//! ONNX (768 каналов энкодера, 320 в предикторе, 1025 токенов у e2e RNN-T)
+//! совпадают, поэтому движок у них общий.
 
 use anyhow::{bail, Context, Result};
 use ort::session::Session;
@@ -17,6 +22,17 @@ pub const RNNT_DECODER_FILE: &str = "v3_e2e_rnnt_decoder.int8.onnx";
 pub const RNNT_JOINT_FILE: &str = "v3_e2e_rnnt_joint.int8.onnx";
 pub const RNNT_VOCAB_FILE: &str = "v3_e2e_rnnt_vocab.txt";
 
+/// GigaAM v4: имена файлов другие, интерфейсы ONNX те же. Энкодер общий с
+/// raw-головой, а у e2e — свои декодер и joint, поэтому их имена и скачиваются.
+pub const V4_RNNT_ENCODER_FILE: &str = "v4_rnnt_encoder.int8.onnx";
+pub const V4_RNNT_DECODER_FILE: &str = "v4_rnnt_e2e_decoder.int8.onnx";
+pub const V4_RNNT_JOINT_FILE: &str = "v4_rnnt_e2e_joint.int8.onnx";
+pub const V4_RNNT_VOCAB_FILE: &str = "v4_rnnt_e2e_vocab.txt";
+pub const V4_CTC_FILE: &str = "v4_ctc.int8.onnx";
+pub const V4_CTC_VOCAB_FILE: &str = "v4_ctc_e2e_vocab.txt";
+/// Параметры модели, в том числе ограничение декодера RNN-T.
+pub const CONFIG_FILE: &str = "config.json";
+
 /// Препроцессор из onnx-asr: считает те самые лог-мел-признаки, на которых
 /// модель обучалась. Лежит в бинарнике — 44 КБ, а свой расчёт мел-фильтров
 /// был бы лишним риском. Происхождение и лицензия — в `assets/README.md`.
@@ -25,10 +41,76 @@ const PREPROCESSOR: &[u8] = include_bytes!("../assets/gigaam_v3.onnx");
 /// Меньше одного окна анализа препроцессор не переварит.
 const MIN_SAMPLES: usize = 320;
 
+/// Имена файлов своей версии. Версии различаются только ими: интерфейсы
+/// ONNX совпадают (768 каналов энкодера, 320 в предикторе, 1025 токенов у
+/// e2e RNN-T), поэтому движок один на обе.
+struct Files {
+    encoder: &'static str,
+    decoder: &'static str,
+    joint: &'static str,
+    rnnt_vocab: &'static str,
+    ctc: &'static str,
+    ctc_vocab: &'static str,
+    ctc_output: &'static str,
+}
+
+impl Files {
+    /// Версию видно по файлам: каталог скачивает только свою.
+    fn detect(dir: &Path) -> Self {
+        if dir.join(V4_RNNT_ENCODER_FILE).is_file() || dir.join(V4_CTC_FILE).is_file() {
+            Self {
+                encoder: V4_RNNT_ENCODER_FILE,
+                decoder: V4_RNNT_DECODER_FILE,
+                joint: V4_RNNT_JOINT_FILE,
+                rnnt_vocab: V4_RNNT_VOCAB_FILE,
+                ctc: V4_CTC_FILE,
+                ctc_vocab: V4_CTC_VOCAB_FILE,
+                ctc_output: "e2e_log_probs",
+            }
+        } else {
+            Self {
+                encoder: RNNT_ENCODER_FILE,
+                decoder: RNNT_DECODER_FILE,
+                joint: RNNT_JOINT_FILE,
+                rnnt_vocab: RNNT_VOCAB_FILE,
+                ctc: MODEL_FILE,
+                ctc_vocab: VOCAB_FILE,
+                ctc_output: "log_probs",
+            }
+        }
+    }
+}
+
+/// Сколько токенов разрешено на кадр. У v3 в `config.json` три, у v4 десять:
+/// с меньшим значением v4 теряет слова на длинных фразах. Без файла настроек
+/// (установка прежней версии) остаётся прежнее поведение.
+fn max_tokens_per_step(dir: &Path) -> usize {
+    const DEFAULT: usize = 3;
+    let Ok(text) = std::fs::read_to_string(dir.join(CONFIG_FILE)) else {
+        return DEFAULT;
+    };
+    let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+        log::warn!("config.json модели GigaAM не разобрался, беру {DEFAULT} токена на кадр");
+        return DEFAULT;
+    };
+    config
+        .get("max_tokens_per_step")
+        .and_then(|value| value.as_u64())
+        .filter(|value| *value > 0)
+        .map(|value| value as usize)
+        .unwrap_or(DEFAULT)
+}
+
 pub struct GigaAm {
     preprocessor: Session,
     model: AcousticModel,
     vocab: Vocab,
+    /// Сколько токенов разрешено на кадр в RNN-T. У v3 три, у v4 десять;
+    /// значение лежит в `config.json` рядом с весами.
+    max_tokens: usize,
+    /// Имя выхода CTC: у v4 в одном файле две головы, raw и e2e, и нам нужна
+    /// вторая — она отдаёт пунктуацию и числа.
+    ctc_output: &'static str,
     formatter: Option<crate::gigaam_format::Formatter>,
 }
 
@@ -44,19 +126,22 @@ struct Rnnt {
 }
 
 /// Жадное декодирование transducer: blank переводит на следующий кадр,
-/// остальные токены (включая повторы) остаются в тексте. После трёх токенов
-/// кадр меняется принудительно, как в onnx-asr. refresh сообщает декодеру,
-/// что предыдущий токен принят и нужно обновить prediction/LSTM.
+/// остальные токены (включая повторы) остаются в тексте. После `max_tokens`
+/// токенов кадр меняется принудительно, как в onnx-asr. Ограничение берётся
+/// из `config.json` модели: у v3 это три, у v4 — десять, и меньшее значение
+/// срезало бы часть текста. refresh сообщает декодеру, что предыдущий токен
+/// принят и нужно обновить prediction/LSTM.
 fn greedy_rnnt(
     frames: usize,
     blank: usize,
+    max_tokens: usize,
     mut next: impl FnMut(usize, usize, bool) -> Result<usize>,
 ) -> Result<Vec<usize>> {
     let mut ids = Vec::new();
     let mut previous = blank;
     let mut refresh = true;
     for frame in 0..frames {
-        for _ in 0..3 {
+        for _ in 0..max_tokens {
             let token = next(frame, previous, refresh)?;
             refresh = token != blank;
             if token == blank {
@@ -75,6 +160,7 @@ impl Rnnt {
         features: Tensor<f32>,
         lengths: Tensor<i64>,
         vocab: &Vocab,
+        max_tokens: usize,
     ) -> Result<Vec<usize>> {
         let outputs = self.encoder.run(ort::inputs![
             "audio_signal" => features,
@@ -95,46 +181,51 @@ impl Rnnt {
         let mut prediction = Vec::new();
         // Алгоритм и имена ONNX-тензоров сверены с onnx-asr (MIT),
         // src/onnx_asr/models/gigaam.py; см. assets/README.md.
-        greedy_rnnt(frames as usize, vocab.blank, |frame, previous, refresh| {
-            if refresh {
-                let decoded = self.decoder.run(ort::inputs![
-                    "x" => Tensor::from_array((vec![1, 1], vec![previous as i64]))?,
-                    "h.1" => Tensor::from_array((vec![1, 1, 320], h.clone()))?,
-                    "c.1" => Tensor::from_array((vec![1, 1, 320], c.clone()))?
-                ])?;
-                let (shape, data) = decoded["dec"].try_extract_tensor::<f32>()?;
-                if shape.as_ref() != [1, 1, 320] {
-                    bail!("неожиданная размерность декодера RNN-T: {shape:?}");
+        greedy_rnnt(
+            frames as usize,
+            vocab.blank,
+            max_tokens,
+            |frame, previous, refresh| {
+                if refresh {
+                    let decoded = self.decoder.run(ort::inputs![
+                        "x" => Tensor::from_array((vec![1, 1], vec![previous as i64]))?,
+                        "h.1" => Tensor::from_array((vec![1, 1, 320], h.clone()))?,
+                        "c.1" => Tensor::from_array((vec![1, 1, 320], c.clone()))?
+                    ])?;
+                    let (shape, data) = decoded["dec"].try_extract_tensor::<f32>()?;
+                    if shape.as_ref() != [1, 1, 320] {
+                        bail!("неожиданная размерность декодера RNN-T: {shape:?}");
+                    }
+                    prediction = data.to_vec();
+                    h = decoded["h"].try_extract_tensor::<f32>()?.1.to_vec();
+                    c = decoded["c"].try_extract_tensor::<f32>()?.1.to_vec();
                 }
-                prediction = data.to_vec();
-                h = decoded["h"].try_extract_tensor::<f32>()?.1.to_vec();
-                c = decoded["c"].try_extract_tensor::<f32>()?.1.to_vec();
-            }
-            // Энкодер отдаёт [batch, channel, time], joint принимает один
-            // кадр [1, 768, 1]. prediction транспонирован в [1, 320, 1].
-            let frame_data: Vec<f32> = (0..768).map(|ch| encoded[ch * steps + frame]).collect();
-            let joint = self.joint.run(ort::inputs![
-                "enc" => Tensor::from_array((vec![1, 768, 1], frame_data))?,
-                "dec" => Tensor::from_array((vec![1, 320, 1], prediction.clone()))?
-            ])?;
-            let (_, logits) = joint["joint"].try_extract_tensor::<f32>()?;
-            if logits.len() != vocab.tokens.len() {
-                bail!("выход joint RNN-T не соответствует словарю");
-            }
-            // В случае равных вероятностей, как numpy.argmax, берём первый.
-            let token =
-                logits.iter().enumerate().fold(
-                    0,
-                    |best, (i, value)| {
-                        if *value > logits[best] {
-                            i
-                        } else {
-                            best
-                        }
-                    },
-                );
-            Ok(token)
-        })
+                // Энкодер отдаёт [batch, channel, time], joint принимает один
+                // кадр [1, 768, 1]. prediction транспонирован в [1, 320, 1].
+                let frame_data: Vec<f32> = (0..768).map(|ch| encoded[ch * steps + frame]).collect();
+                let joint = self.joint.run(ort::inputs![
+                    "enc" => Tensor::from_array((vec![1, 768, 1], frame_data))?,
+                    "dec" => Tensor::from_array((vec![1, 320, 1], prediction.clone()))?
+                ])?;
+                let (_, logits) = joint["joint"].try_extract_tensor::<f32>()?;
+                if logits.len() != vocab.tokens.len() {
+                    bail!("выход joint RNN-T не соответствует словарю");
+                }
+                // В случае равных вероятностей, как numpy.argmax, берём первый.
+                let token =
+                    logits.iter().enumerate().fold(
+                        0,
+                        |best, (i, value)| {
+                            if *value > logits[best] {
+                                i
+                            } else {
+                                best
+                            }
+                        },
+                    );
+                Ok(token)
+            },
+        )
     }
 }
 
@@ -233,8 +324,13 @@ pub fn assemble(tokens: &[&str]) -> String {
 impl GigaAm {
     /// Загружает модель из папки, куда её скачал каталог.
     pub fn load(dir: &Path) -> Result<Self> {
-        let rnnt = dir.join(RNNT_ENCODER_FILE).is_file();
-        let vocab_path = dir.join(if rnnt { RNNT_VOCAB_FILE } else { VOCAB_FILE });
+        let files = Files::detect(dir);
+        let rnnt = dir.join(files.encoder).is_file();
+        let vocab_path = dir.join(if rnnt {
+            files.rnnt_vocab
+        } else {
+            files.ctc_vocab
+        });
         let vocab = parse_vocab(
             &std::fs::read_to_string(&vocab_path)
                 .with_context(|| format!("не прочитать {}", vocab_path.display()))?,
@@ -251,18 +347,20 @@ impl GigaAm {
         };
         let model = if rnnt {
             AcousticModel::Rnnt(Box::new(Rnnt {
-                encoder: load(RNNT_ENCODER_FILE)?,
-                decoder: load(RNNT_DECODER_FILE)?,
-                joint: load(RNNT_JOINT_FILE)?,
+                encoder: load(files.encoder)?,
+                decoder: load(files.decoder)?,
+                joint: load(files.joint)?,
             }))
         } else {
-            AcousticModel::Ctc(load(MODEL_FILE)?)
+            AcousticModel::Ctc(load(files.ctc)?)
         };
 
         Ok(Self {
             preprocessor,
             model,
             vocab,
+            max_tokens: max_tokens_per_step(dir),
+            ctc_output: files.ctc_output,
             formatter: None,
         })
     }
@@ -322,7 +420,7 @@ impl GigaAm {
                     "features" => features,
                     "feature_lengths" => feature_lengths
                 ])?;
-                let (shape, log_probs) = outputs["log_probs"].try_extract_tensor::<f32>()?;
+                let (shape, log_probs) = outputs[self.ctc_output].try_extract_tensor::<f32>()?;
                 let classes = *shape
                     .last()
                     .context("модель вернула тензор без размерности")?
@@ -333,7 +431,7 @@ impl GigaAm {
                 greedy_ctc(log_probs, classes, self.vocab.blank)
             }
             AcousticModel::Rnnt(model) => {
-                model.transcribe(features, feature_lengths, &self.vocab)?
+                model.transcribe(features, feature_lengths, &self.vocab, self.max_tokens)?
             }
         };
         let tokens: Vec<&str> = ids
@@ -352,7 +450,7 @@ mod tests {
     fn rnnt_blank_не_меняет_prediction_а_повтор_сохраняется() {
         let mut calls = Vec::new();
         let mut answers = [1, 3, 3, 1, 3].into_iter();
-        let ids = greedy_rnnt(3, 3, |frame, previous, refresh| {
+        let ids = greedy_rnnt(3, 3, 3, |frame, previous, refresh| {
             calls.push((frame, previous, refresh));
             Ok(answers.next().unwrap())
         })
@@ -372,14 +470,14 @@ mod tests {
 
     #[test]
     fn rnnt_ограничивает_токены_и_передаёт_ошибки() {
-        let ids = greedy_rnnt(2, 3, |_, _, refresh| {
+        let ids = greedy_rnnt(2, 3, 3, |_, _, refresh| {
             assert!(refresh);
             Ok(1)
         })
         .unwrap();
         assert_eq!(ids, [1; 6]);
-        assert!(greedy_rnnt(1, 3, |_, _, _| bail!("ошибка ONNX")).is_err());
-        assert!(greedy_rnnt(0, 3, |_, _, _| panic!("нет кадров"))
+        assert!(greedy_rnnt(1, 3, 3, |_, _, _| bail!("ошибка ONNX")).is_err());
+        assert!(greedy_rnnt(0, 3, 3, |_, _, _| panic!("нет кадров"))
             .unwrap()
             .is_empty());
     }
