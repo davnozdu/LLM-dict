@@ -1100,9 +1100,14 @@ impl App {
                 egui::Color32::from_rgb(220, 130, 40),
                 format!("Не выданы разрешения: {}", missing.join(", ")),
             );
-            if ui.button("Открыть вкладку «Права»").clicked() {
-                self.tab = Tab::Permissions;
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Выдать разрешения").clicked() {
+                    self.grant_permissions();
+                }
+                if ui.button("Вкладка «Права»").clicked() {
+                    self.tab = Tab::Permissions;
+                }
+            });
             ui.add_space(6.0);
         } else if !self.shared.tap_running.load(Ordering::Relaxed) {
             ui.colored_label(
@@ -3162,10 +3167,79 @@ impl App {
         });
     }
 
+    /// Выдаёт все недостающие разрешения одним нажатием.
+    ///
+    /// У невыданного разрешения сначала стирается запись TCC: после смены
+    /// подписи в списке остаётся строка от прежней сборки — тумблер выглядит
+    /// включённым, а текущему процессу отказывают, и простое переключение
+    /// ничего не меняет. Выданное не трогаем: сброс отобрал бы работающий
+    /// доступ.
+    fn grant_permissions(&mut self) {
+        let (ax, mic, listen) = self.perms.get();
+        let mut asked: Vec<&str> = Vec::new();
+        if !ax.is_ok() {
+            if let Err(e) = permissions::reset_accessibility() {
+                self.toast(format!("tccutil: {e}"));
+            }
+            permissions::prompt_accessibility();
+            asked.push("«Универсальный доступ»");
+        }
+        if !listen.is_ok() {
+            if let Err(e) = permissions::reset_input_monitoring() {
+                self.toast(format!("tccutil: {e}"));
+            }
+            permissions::prompt_input_monitoring();
+            asked.push("«Мониторинг ввода»");
+        }
+        if !mic.is_ok() {
+            if mic == permissions::Status::Denied {
+                let _ = permissions::reset_microphone();
+            }
+            permissions::prompt_microphone();
+            asked.push("«Микрофон»");
+        }
+        if asked.is_empty() {
+            self.toast("Все разрешения уже выданы");
+            return;
+        }
+        // Открываем панель первого невыданного: остальные — соседними
+        // пунктами в том же окне, искать их по меню не нужно.
+        if !ax.is_ok() {
+            permissions::open_accessibility_settings();
+        } else if !listen.is_ok() {
+            permissions::open_input_monitoring_settings();
+        } else {
+            permissions::open_microphone_settings();
+        }
+        self.toast(format!("Включите LLM-dict: {}", asked.join(", ")));
+    }
+
     fn ui_permissions_inner(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Системные разрешения").strong());
         ui.add_space(8.0);
+
+        // Одно нажатие вместо поиска по Системным настройкам: сброс записей,
+        // которые остались от прежней подписи, системные диалоги и нужная
+        // панель. Раздельные кнопки ниже остаются для точечных случаев.
+        ui.horizontal(|ui| {
+            if ui
+                .button(egui::RichText::new("Выдать разрешения").strong())
+                .clicked()
+            {
+                self.grant_permissions();
+            }
+            if let Some(app) = bundle_path() {
+                if ui.small_button("Перезапустить приложение").clicked() {
+                    updater::relaunch(&app);
+                }
+            }
+        });
+        ui.weak(
+            "Сбрасывает записи, оставшиеся от прежней сборки, показывает системные \
+             диалоги и открывает нужную панель. После выдачи — «Перезапустить».",
+        );
+        ui.add_space(10.0);
 
         let (ax, mic, listen) = self.perms.get();
 
@@ -3427,6 +3501,15 @@ fn labeled(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui)) 
         ui.add_sized([130.0, 20.0], egui::Label::new(label));
         content(ui);
     });
+}
+
+/// Путь к бандлу приложения: перезапуск через `open` принимает его, а не сам
+/// бинарник внутри `Contents/MacOS`.
+fn bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    contents.parent().map(|bundle| bundle.to_path_buf())
 }
 
 /// Список моделей появляется после успешной проверки ключа; до этого — обычное поле.
