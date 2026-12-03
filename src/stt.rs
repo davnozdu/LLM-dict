@@ -12,6 +12,7 @@ use anyhow::{bail, Context, Result};
 enum Loaded {
     Parakeet(Box<parakeet_rs::ParakeetTDT>),
     GigaAm(Box<crate::gigaam::GigaAm>),
+    TinyAsr(Box<crate::tinyasr_asr::TinyAsr>),
 }
 
 /// Надо ли грузить модель заново.
@@ -60,6 +61,10 @@ impl LocalEngines {
                 crate::gigaam::GigaAm::load(&spec.dir())
                     .with_context(|| format!("не загрузить модель {model_id}"))?,
             )),
+            Engine::TinyAsr => Loaded::TinyAsr(Box::new(
+                crate::tinyasr_asr::TinyAsr::load(&spec.dir())
+                    .with_context(|| format!("не загрузить модель {model_id}"))?,
+            )),
             Engine::Cloud => bail!("облако не требует загрузки модели"),
             Engine::Llm => bail!("языковая модель загружается не здесь"),
         };
@@ -74,7 +79,10 @@ impl LocalEngines {
 
     /// Язык не принимается: локальные движки его не выбирают, а облако
     /// получает настройку отдельно, в `providers::transcribe`.
-    fn run(&mut self, samples: &[f32]) -> Result<String> {
+    ///
+    /// Исключение — tinyasr: у него язык это параметр декодирования, а не
+    /// свойство модели, и перебор трёх языков стоит втрое дороже.
+    fn run(&mut self, samples: &[f32], language: &str) -> Result<String> {
         match self.loaded.as_mut() {
             Some((_, _, Loaded::Parakeet(model))) => {
                 use parakeet_rs::Transcriber;
@@ -84,6 +92,7 @@ impl LocalEngines {
                 Ok(result.text.trim().to_string())
             }
             Some((_, _, Loaded::GigaAm(model))) => model.transcribe(samples),
+            Some((_, _, Loaded::TinyAsr(model))) => model.transcribe(samples, language),
             None => bail!("локальная модель не загружена"),
         }
     }
@@ -169,6 +178,7 @@ pub fn model_id_for(cfg: &SttConfig, engine: Engine) -> &str {
     match engine {
         Engine::Parakeet => &cfg.parakeet_model,
         Engine::GigaAm => &cfg.gigaam_model,
+        Engine::TinyAsr => &cfg.tinyasr_model,
         Engine::Cloud | Engine::Llm => "",
     }
 }
@@ -186,10 +196,10 @@ pub fn transcribe(
             let wav = crate::audio::to_wav(samples)?;
             crate::providers::transcribe(&cfg.stt, api_key, wav)
         }
-        Engine::Parakeet | Engine::GigaAm => {
+        Engine::Parakeet | Engine::GigaAm | Engine::TinyAsr => {
             let model_id = model_id_for(&cfg.stt, engine).to_string();
             local.ensure(engine, &model_id)?;
-            let out = local.run(samples);
+            let out = local.run(samples, &cfg.stt.language);
             // Отметка ставится и при отказе: модель всё равно в памяти, и
             // отсчёт простоя должен идти от последнего обращения.
             local.last_used = Some(std::time::Instant::now());
@@ -381,5 +391,135 @@ mod tests {
     #[test]
     fn пустая_память_требует_загрузки() {
         assert!(needs_reload(None, Engine::GigaAm, "gigaam-v3-e2e-ctc-int8"));
+    }
+
+    /// Слова в нижнем регистре без знаков препинания: иначе разница между
+    /// движками тонет в запятых.
+    fn normalize(text: &str) -> Vec<String> {
+        text.to_lowercase()
+            .replace('ё', "е")
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Правки, вставки и удаления слов; возвращает (ошибок, слов в эталоне).
+    fn wer(reference: &[String], hypothesis: &[String]) -> (usize, usize) {
+        let mut prev: Vec<usize> = (0..=hypothesis.len()).collect();
+        let mut cur = vec![0usize; hypothesis.len() + 1];
+        for i in 1..=reference.len() {
+            cur[0] = i;
+            for j in 1..=hypothesis.len() {
+                let cost = usize::from(reference[i - 1] != hypothesis[j - 1]);
+                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        (prev[hypothesis.len()], reference.len())
+    }
+
+    /// Стенд для сравнения движков: качество, скорость и память на одном и
+    /// том же наборе записей.
+    ///
+    /// Записи — пары `<имя>.wav` (16 кГц, моно) и `<имя>.txt` с эталонным
+    /// текстом. Запуск:
+    /// `LLM_DICT_BENCH_DIR=/tmp/asrbench cargo test --release --bin llm-dict
+    /// замер_движков -- --ignored --nocapture`
+    #[test]
+    #[ignore = "стенд: нужны скачанные модели и записи в LLM_DICT_BENCH_DIR"]
+    fn замер_движков() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("LLM_DICT_BENCH_DIR").unwrap_or_else(|_| "/tmp/asrbench".into()),
+        );
+        let mut cases = Vec::new();
+        for entry in std::fs::read_dir(&dir).expect("нет папки с записями") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("wav") {
+                continue;
+            }
+            let reference = std::fs::read_to_string(path.with_extension("txt")).unwrap_or_default();
+            let samples = crate::audio::read_wav(&path.to_string_lossy()).expect("wav не читается");
+            cases.push((
+                path.file_stem().unwrap().to_string_lossy().to_string(),
+                samples,
+                reference,
+            ));
+        }
+        cases.sort_by(|a, b| a.0.cmp(&b.0));
+        let total_audio: f32 = cases
+            .iter()
+            .map(|(_, s, _)| s.len() as f32 / 16_000.0)
+            .sum();
+        println!("записей: {}, речи {:.1} с\n", cases.len(), total_audio);
+
+        // Модели разные, а память процесса честно мерится только по одному
+        // движку за запуск: освобождённая куча в систему не возвращается.
+        let models = [
+            (Engine::GigaAm, "gigaam-v3-e2e-ctc-int8", "ru"),
+            (Engine::GigaAm, "gigaam-v4-e2e-rnnt-int8", "ru"),
+            (Engine::TinyAsr, "tinyasr-en-ru-uk", "ru"),
+            (Engine::TinyAsr, "tinyasr-en-ru-uk", "auto"),
+        ];
+        let index: usize = std::env::var("LLM_DICT_BENCH_MODEL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let (engine, id, lang) = models[index];
+
+        let mut local = LocalEngines::default();
+        let before = память_процесса();
+        let started = std::time::Instant::now();
+        local.ensure(engine, id).expect("модель не загрузилась");
+        let load = started.elapsed().as_secs_f32();
+        let after = память_процесса();
+
+        // Первый вызов дороже остальных: веса подтягиваются с диска по мере
+        // обращения, и в медиану он попадать не должен.
+        let started = std::time::Instant::now();
+        local
+            .run(&cases[0].1, lang)
+            .expect("распознавание не удалось");
+        let first = started.elapsed().as_secs_f32();
+
+        let mut passes = Vec::new();
+        let mut texts = Vec::new();
+        for pass in 0..3 {
+            let mut decode = 0.0f32;
+            texts.clear();
+            for (_, samples, _) in &cases {
+                let started = std::time::Instant::now();
+                let text = local.run(samples, lang).expect("распознавание не удалось");
+                decode += started.elapsed().as_secs_f32();
+                texts.push(text);
+            }
+            passes.push(decode);
+            println!("  прогон {}: {decode:.2} с", pass + 1);
+        }
+        passes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = passes[1];
+
+        let (mut errors, mut words) = (0usize, 0usize);
+        for ((name, _, reference), text) in cases.iter().zip(&texts) {
+            let (e, n) = wer(&normalize(reference), &normalize(text));
+            errors += e;
+            words += n;
+            println!(
+                "  {name}: {:.0}%\n    эталон: {}\n    модель: {text}",
+                100.0 * e as f32 / n as f32,
+                reference.trim()
+            );
+        }
+        println!(
+            "\n{id} ({lang}): загрузка {load:.2} с, первый вызов {first:.2} с, \
+             память +{:.0} МБ (процесс {} МБ), декод {median:.2} с на {total_audio:.1} с \
+             речи ({:.0}x), WER {:.1}% ({errors} из {words} слов)\n",
+            (after as f64 - before as f64) / 1024.0,
+            after / 1024,
+            total_audio / median,
+            100.0 * errors as f32 / words as f32,
+        );
     }
 }

@@ -105,6 +105,8 @@ pub struct SttConfig {
     pub parakeet_model: String,
     /// Выбранная модель движка GigaAM.
     pub gigaam_model: String,
+    /// Выбранная модель движка tinyasr.
+    pub tinyasr_model: String,
     /// Исправлять регистр и пунктуацию в русской диктовке GigaAM.
     pub gigaam_formatting: bool,
     /// Загружать локальную модель при запуске, не дожидаясь первой диктовки.
@@ -123,6 +125,7 @@ impl Default for SttConfig {
             prompt: String::new(),
             parakeet_model: "parakeet-tdt-0.6b-v3-int8".into(),
             gigaam_model: "gigaam-v3-e2e-ctc-int8".into(),
+            tinyasr_model: "tinyasr-en-ru-uk".into(),
             gigaam_formatting: true,
             preload_local: true,
         }
@@ -768,6 +771,17 @@ mod storage_tests {
         .expect("старый файл должен читаться");
         assert_eq!(cfg.stt.provider, Provider::Groq);
         assert_eq!(cfg.stt.key_account(), "groq_api_key");
+    }
+
+    /// Настройки, сделанные до появления tinyasr, должны получать модель по
+    /// умолчанию: без поля `tinyasr_model` движок остался бы без файла, и
+    /// выбор молча падал бы на «модель не скачана».
+    #[test]
+    fn старый_файл_получает_модель_tinyasr_по_умолчанию() {
+        let cfg: Config = toml::from_str("[stt]\nengine = \"TinyAsr\"\n")
+            .expect("файл без нового поля должен читаться");
+        assert_eq!(cfg.stt.engine, crate::models::Engine::TinyAsr);
+        assert_eq!(cfg.stt.tinyasr_model, "tinyasr-en-ru-uk");
     }
 
     #[test]

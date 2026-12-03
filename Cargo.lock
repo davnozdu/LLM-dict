@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "llm-dict"
-version = "0.16.16"
+version = "0.16.17"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2813,6 +2813,7 @@ dependencies = [
  "directories",
  "eframe",
  "egui",
+ "flate2",
  "fst",
  "hound",
  "keyring",
@@ -2829,6 +2830,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tiny_http",
+ "tinyasr",
  "tokenizers",
  "tokio",
  "toml 1.1.4+spec-1.1.0",
@@ -5159,6 +5161,11 @@ dependencies = [
  "httpdate",
  "log",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
+source = "git+https://github.com/dkaraush/tinyasr?rev=5144cc9dc6251fc6f451d59f3431e1664ab07fc3#5144cc9dc6251fc6f451d59f3431e1664ab07fc3"
 
 [[package]]
 name = "tinystr"

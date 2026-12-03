@@ -26,6 +26,11 @@ pub enum Engine {
     /// английский, зато на русском заметно точнее Parakeet и сам расставляет
     /// знаки препинания. Считается своим кодом — см. `gigaam.rs`.
     GigaAm,
+    /// tinyasr: маленькие многоязычные модели Zipformer2 со своим движком и
+    /// своим форматом весов, без ONNX Runtime. Русский, английский и
+    /// украинский в одной модели весом 32 МБ. Считается библиотекой из
+    /// GitHub — см. `tinyasr_asr.rs`.
+    TinyAsr,
     /// Локальная языковая модель через llama.cpp. Не распознаёт речь —
     /// обрабатывает уже распознанный текст, поэтому в списке движков
     /// распознавания (`ALL`) её нет.
@@ -38,6 +43,7 @@ impl Engine {
             Engine::Cloud => "Groq (облако)",
             Engine::Parakeet => "Parakeet (локально)",
             Engine::GigaAm => "GigaAM (локально)",
+            Engine::TinyAsr => "tinyasr (локально)",
             Engine::Llm => "Локальная языковая модель",
         }
     }
@@ -46,7 +52,12 @@ impl Engine {
         !matches!(self, Engine::Cloud)
     }
 
-    pub const ALL: [Engine; 3] = [Engine::Cloud, Engine::GigaAm, Engine::Parakeet];
+    pub const ALL: [Engine; 4] = [
+        Engine::Cloud,
+        Engine::GigaAm,
+        Engine::TinyAsr,
+        Engine::Parakeet,
+    ];
 }
 
 pub struct ModelFile {
@@ -260,6 +271,39 @@ pub static CATALOG: &[ModelSpec] = &[
                     "/config.json"
                 ),
                 size: 136,
+            },
+        ],
+    },
+    // tinyasr: движок свой, веса свои — общих файлов с ONNX-моделями нет.
+    // Адреса закреплены на коммите: библиотека берётся из той же ревизии, и
+    // подмена весов под тем же именем иначе прошла бы незамеченной (модель
+    // считается установленной по размерам файлов).
+    //
+    // Лицензия модели — GPL-3.0-or-later: приложение с ней распространяется
+    // под GPLv3, поэтому в заметке это сказано прямо.
+    ModelSpec {
+        id: "tinyasr-en-ru-uk",
+        engine: Engine::TinyAsr,
+        title: "tinyasr en-ru-uk (int4)",
+        note: "Русский, английский и украинский в одной модели на 32 МБ — в шесть раз \
+               меньше GigaAM и в двадцать раз меньше Parakeet. Пунктуация, заглавные \
+               и числа от самой модели, таймстемпы по словам. Лицензия GPLv3.",
+        files: &[
+            ModelFile {
+                name: crate::tinyasr_asr::MODEL_FILE,
+                url: concat!(
+                    "https://raw.githubusercontent.com/dkaraush/tinyasr/",
+                    "5144cc9dc6251fc6f451d59f3431e1664ab07fc3/models/en-ru-uk.tzf.gz"
+                ),
+                size: 33_400_935,
+            },
+            ModelFile {
+                name: crate::tinyasr_asr::VAD_FILE,
+                url: concat!(
+                    "https://raw.githubusercontent.com/dkaraush/tinyasr/",
+                    "5144cc9dc6251fc6f451d59f3431e1664ab07fc3/models/silero_vad.onnx.gz"
+                ),
+                size: 1_936_861,
             },
         ],
     },
@@ -634,6 +678,18 @@ mod tests {
             crate::gigaam::V4_RNNT_VOCAB_FILE,
             crate::gigaam::CONFIG_FILE,
         ] {
+            assert!(names.contains(&name), "в каталоге нет {name}");
+        }
+    }
+
+    /// tinyasr — третий движок, и его файлы каталог обязан скачивать целиком:
+    /// модель без VAD библиотека не загрузит.
+    #[test]
+    fn каталог_tinyasr_содержит_все_файлы_движка() {
+        let spec = find("tinyasr-en-ru-uk").expect("модели нет в каталоге");
+        assert_eq!(spec.engine, Engine::TinyAsr);
+        let names: Vec<&str> = spec.files.iter().map(|f| f.name).collect();
+        for name in [crate::tinyasr_asr::MODEL_FILE, crate::tinyasr_asr::VAD_FILE] {
             assert!(names.contains(&name), "в каталоге нет {name}");
         }
     }

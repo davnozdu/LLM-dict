@@ -1554,6 +1554,11 @@ impl App {
                     "GigaAM знает русский и английский и выбор здесь не учитывает — \
                      он влияет только на облачное распознавание.",
                 );
+            } else if self.cfg.stt.engine == Engine::TinyAsr {
+                ui.weak(
+                    "tinyasr знает английский, русский и украинский. Указанный язык \
+                     ускоряет распознавание втрое; на любом другом он перебирает все три.",
+                );
             } else if self.cfg.stt.language == "auto" {
                 ui.weak(
                     "Автоопределение стоит лишнего прохода по записи и иногда ошибается \
@@ -1885,6 +1890,7 @@ impl App {
             let selected = match spec.engine {
                 Engine::Parakeet => self.cfg.stt.parakeet_model == spec.id,
                 Engine::GigaAm => self.cfg.stt.gigaam_model == spec.id,
+                Engine::TinyAsr => self.cfg.stt.tinyasr_model == spec.id,
                 Engine::Llm => self.cfg.local_llm.model == spec.id,
                 Engine::Cloud => false,
             };
@@ -1897,6 +1903,7 @@ impl App {
                         match spec.engine {
                             Engine::Parakeet => self.cfg.stt.parakeet_model = spec.id.to_string(),
                             Engine::GigaAm => self.cfg.stt.gigaam_model = spec.id.to_string(),
+                            Engine::TinyAsr => self.cfg.stt.tinyasr_model = spec.id.to_string(),
                             Engine::Llm => self.cfg.local_llm.model = spec.id.to_string(),
                             Engine::Cloud => {}
                         }
@@ -1906,7 +1913,10 @@ impl App {
                     // названию модели не видно, к какому она относится, —
                     // а выбор в каждом движке свой.
                     if spec.id != models::GIGAAM_FORMATTER.id
-                        && matches!(spec.engine, Engine::GigaAm | Engine::Parakeet)
+                        && matches!(
+                            spec.engine,
+                            Engine::GigaAm | Engine::TinyAsr | Engine::Parakeet
+                        )
                     {
                         ui.weak(spec.engine.label());
                     }

@@ -34,6 +34,7 @@ mod server;
 mod stt;
 mod text_guard;
 mod theme;
+mod tinyasr_asr;
 mod typography;
 mod updater;
 
