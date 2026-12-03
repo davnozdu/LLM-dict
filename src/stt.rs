@@ -393,6 +393,25 @@ mod tests {
         assert!(needs_reload(None, Engine::GigaAm, "gigaam-v3-e2e-ctc-int8"));
     }
 
+    /// В списке локальных моделей должна гореть ровно одна галочка.
+    ///
+    /// Пока радиокнопка означала «выбрана в своём движке», активных было
+    /// столько же, сколько движков, и по списку нельзя было понять, чем
+    /// приложение распознаёт на самом деле.
+    #[test]
+    fn активная_модель_в_каталоге_ровно_одна() {
+        let mut cfg = SttConfig::default();
+        for engine in [Engine::GigaAm, Engine::TinyAsr, Engine::Parakeet] {
+            cfg.engine = engine;
+            let active: Vec<&str> = models::CATALOG
+                .iter()
+                .filter(|spec| selected(&cfg) == (spec.engine, spec.id))
+                .map(|spec| spec.id)
+                .collect();
+            assert_eq!(active.len(), 1, "{engine:?}: активно {active:?}");
+        }
+    }
+
     /// Слова в нижнем регистре без знаков препинания: иначе разница между
     /// движками тонет в запятых.
     fn normalize(text: &str) -> Vec<String> {

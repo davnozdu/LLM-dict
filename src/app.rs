@@ -1891,11 +1891,16 @@ impl App {
                 .as_ref()
                 .is_some_and(|d| d.model_id == spec.id);
 
-            // Радиокнопка выбирает модель внутри своего движка, а не движок.
-            let selected = match spec.engine {
-                Engine::Parakeet => self.cfg.stt.parakeet_model == spec.id,
-                Engine::GigaAm => self.cfg.stt.gigaam_model == spec.id,
-                Engine::TinyAsr => self.cfg.stt.tinyasr_model == spec.id,
+            // Активная модель одна на всё приложение.
+            //
+            // Раньше радиокнопка означала «выбрана в своём движке»: у каждого
+            // движка была своя, и в списке одновременно горели три галочки —
+            // по ним нельзя было понять, чем распознаётся прямо сейчас.
+            let active = crate::stt::selected(&self.cfg.stt);
+            let chosen = match spec.engine {
+                Engine::Parakeet | Engine::GigaAm | Engine::TinyAsr => {
+                    active == (spec.engine, spec.id)
+                }
                 Engine::Llm => self.cfg.local_llm.model == spec.id,
                 Engine::Cloud => false,
             };
@@ -1904,19 +1909,33 @@ impl App {
                 ui.horizontal(|ui| {
                     if spec.id == models::GIGAAM_FORMATTER.id {
                         ui.checkbox(&mut self.cfg.stt.gigaam_formatting, spec.title);
-                    } else if ui.radio(selected, spec.title).clicked() {
+                    } else if ui.radio(chosen, spec.title).clicked() {
+                        // Модели у каждого движка свои, поэтому выбор модели —
+                        // это и выбор движка: без этого галочка врала бы.
+                        let switched = self.cfg.stt.engine != spec.engine;
                         match spec.engine {
-                            Engine::Parakeet => self.cfg.stt.parakeet_model = spec.id.to_string(),
-                            Engine::GigaAm => self.cfg.stt.gigaam_model = spec.id.to_string(),
-                            Engine::TinyAsr => self.cfg.stt.tinyasr_model = spec.id.to_string(),
+                            Engine::Parakeet => {
+                                self.cfg.stt.engine = Engine::Parakeet;
+                                self.cfg.stt.parakeet_model = spec.id.to_string();
+                            }
+                            Engine::GigaAm => {
+                                self.cfg.stt.engine = Engine::GigaAm;
+                                self.cfg.stt.gigaam_model = spec.id.to_string();
+                            }
+                            Engine::TinyAsr => {
+                                self.cfg.stt.engine = Engine::TinyAsr;
+                                self.cfg.stt.tinyasr_model = spec.id.to_string();
+                            }
                             Engine::Llm => self.cfg.local_llm.model = spec.id.to_string(),
                             Engine::Cloud => {}
                         }
+                        if switched {
+                            self.toast(format!("Распознавание: {}", spec.engine.label()));
+                        }
                     }
                     ui.weak(models::human_size(spec.total_size()));
-                    // В списке распознавания теперь два движка, и по одному
-                    // названию модели не видно, к какому она относится, —
-                    // а выбор в каждом движке свой.
+                    // В списке распознавания три движка, и по одному названию
+                    // модели не видно, к какому она относится.
                     if spec.id != models::GIGAAM_FORMATTER.id
                         && matches!(
                             spec.engine,
