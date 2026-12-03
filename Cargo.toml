@@ -1,6 +1,6 @@
 [package]
 name = "llm-dict"
-version = "0.16.21"
+version = "0.16.22"
 edition = "2021"
 rust-version = "1.82"
 description = "Диктовка через LLM: горячая клавиша, распознавание речи в облаке, вставка под курсором"
@@ -67,6 +67,14 @@ block2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSString", "NSGeometry"] }
 
 [profile.release]
-opt-level = 3
+opt-level = 2
 lto = "thin"
 strip = true
+
+# Счёт tinyasr компилируется нами (в отличие от ONNX Runtime у GigaAM), и
+# именно на него уходит почти всё время распознавания. В общем профиле
+# держим 2 ради времени сборки, а этому крейту даём 3: полная сборка всех
+# зависимостей с третьим уровнем не влезает в лимит CI, а выигрыш даёт
+# один этот крейт.
+[profile.release.package.tinyasr]
+opt-level = 3
