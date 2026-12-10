@@ -1,5 +1,7 @@
 # LLM-dict
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
+
 Диктовка для macOS: удерживаете клавишу, говорите, отпускаете — текст появляется там, где стоит курсор.
 
 Распознавание идёт через любой OpenAI-совместимый API (по умолчанию Groq с `whisper-large-v3-turbo`), при желании текст сразу проходит через языковую модель — перевод, корректура или произвольная переработка по своему промпту.
@@ -381,3 +383,13 @@ POST /chat/completions
 MIT.
 
 Одна зависимость — движок [tinyasr](https://github.com/dkaraush/tinyasr) вместе с файлами моделей — под GPL-3.0-or-later. MIT совместим с GPL, поэтому отдельного согласия не требуется, но собранное приложение целиком распространяется под GPLv3. Исходники открыты, так что это ничего не меняет на практике; код самого приложения остаётся под MIT.
+
+## Поддержать проект
+
+Проект делается один, в свободное время и бесплатно. Если он сэкономил вам время —
+можно отблагодарить:
+
+- **GitHub Sponsors**: https://github.com/sponsors/davnozdu — разово или ежемесячно
+- **PayPal**: https://paypal.me/davnozdu
+
+[![Sponsor](https://img.shields.io/badge/Sponsor-GitHub%20Sponsors-EA4AAA?logo=github&logoColor=white)](https://github.com/sponsors/davnozdu)
