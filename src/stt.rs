@@ -481,6 +481,7 @@ mod tests {
             (Engine::GigaAm, "gigaam-v4-e2e-rnnt-int8", "ru"),
             (Engine::TinyAsr, "tinyasr-en-ru-uk", "ru"),
             (Engine::TinyAsr, "tinyasr-en-ru-uk", "auto"),
+            (Engine::GigaAm, "gigaam-v4-e2e-rnnt-c", "ru"),
         ];
         let index: usize = std::env::var("LLM_DICT_BENCH_MODEL")
             .ok()

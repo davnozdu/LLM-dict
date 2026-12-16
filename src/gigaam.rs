@@ -57,7 +57,10 @@ struct Files {
 impl Files {
     /// Версию видно по файлам: каталог скачивает только свою.
     fn detect(dir: &Path) -> Self {
-        if dir.join(V4_RNNT_ENCODER_FILE).is_file() || dir.join(V4_CTC_FILE).is_file() {
+        if dir.join(V4_RNNT_ENCODER_FILE).is_file()
+            || dir.join(V4_CTC_FILE).is_file()
+            || dir.join(crate::gigaam_native::WEIGHTS_FILE).is_file()
+        {
             Self {
                 encoder: V4_RNNT_ENCODER_FILE,
                 decoder: V4_RNNT_DECODER_FILE,
@@ -329,7 +332,10 @@ impl GigaAm {
     /// Загружает модель из папки, куда её скачал каталог.
     pub fn load(dir: &Path) -> Result<Self> {
         let files = Files::detect(dir);
-        let rnnt = dir.join(files.encoder).is_file();
+        // Своему движку ONNX-файлы не нужны: у его модели в каталоге их нет.
+        let native_path = dir.join(crate::gigaam_native::WEIGHTS_FILE);
+        let has_onnx = dir.join(files.encoder).is_file();
+        let rnnt = has_onnx || native_path.is_file();
         let vocab_path = dir.join(if rnnt {
             files.rnnt_vocab
         } else {
@@ -341,9 +347,9 @@ impl GigaAm {
         )?;
 
         // Свой движок берётся, когда рядом лежит его файл весов (пока только
-        // у v4 RNN-T). Не открылся — остаётся путь через ONNX Runtime.
-        let native_path = dir.join(crate::gigaam_native::WEIGHTS_FILE);
-        if rnnt && native_path.is_file() {
+        // у v4 RNN-T). Не открылся — остаётся путь через ONNX Runtime, если
+        // ONNX-файлы есть; у модели своего движка их нет, и ошибка уходит наверх.
+        if native_path.is_file() {
             match crate::gigaam_native::Native::load(&native_path) {
                 Ok(native) => {
                     return Ok(Self {
@@ -355,6 +361,7 @@ impl GigaAm {
                         formatter: None,
                     })
                 }
+                Err(e) if !has_onnx => return Err(e),
                 Err(e) => log::warn!("{e:#}; распознаю через ONNX Runtime"),
             }
         }

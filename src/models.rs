@@ -274,6 +274,47 @@ pub static CATALOG: &[ModelSpec] = &[
             },
         ],
     },
+    // Та же GigaAM v4 на своём движке на C (`native/gigaam`): веса одним
+    // файлом через mmap, без ONNX Runtime. Отдельная запись, а не лишний файл
+    // у ONNX-версии: установленной модель считается по полному набору файлов,
+    // и у тех, кто уже скачал ONNX-версию, она внезапно стала бы «не
+    // скачанной». Файлы закреплены на ревизии репозитория; веса получены из
+    // ONNX-экспорта скриптом `tools/gigaam_export.py`.
+    ModelSpec {
+        id: "gigaam-v4-e2e-rnnt-c",
+        engine: Engine::GigaAm,
+        title: "GigaAM v4 e2e RNN-T (свой движок)",
+        note: "Та же модель v4, но на своём движке на C без ONNX Runtime. Веса \
+               читаются прямо из файла: память процесса +1 МБ вместо +425 МБ, \
+               и при нехватке памяти они не уходят в своп. Распознаёт на пятую \
+               часть быстрее, текст тот же.",
+        files: &[
+            ModelFile {
+                name: crate::gigaam_native::WEIGHTS_FILE,
+                url: concat!(
+                    "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
+                    "9123fb7f45878479e57200e207c7b483e82f7dc4/gigaam_v4.gamc"
+                ),
+                size: 250_668_416,
+            },
+            ModelFile {
+                name: crate::gigaam::V4_RNNT_VOCAB_FILE,
+                url: concat!(
+                    "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
+                    "9123fb7f45878479e57200e207c7b483e82f7dc4/v4_rnnt_e2e_vocab.txt"
+                ),
+                size: 9_982,
+            },
+            ModelFile {
+                name: crate::gigaam::CONFIG_FILE,
+                url: concat!(
+                    "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
+                    "9123fb7f45878479e57200e207c7b483e82f7dc4/config.json"
+                ),
+                size: 136,
+            },
+        ],
+    },
     // tinyasr: движок свой, веса свои — общих файлов с ONNX-моделями нет.
     // Адреса закреплены на коммите: библиотека берётся из той же ревизии, и
     // подмена весов под тем же именем иначе прошла бы незамеченной (модель
@@ -680,6 +721,23 @@ mod tests {
         ] {
             assert!(names.contains(&name), "в каталоге нет {name}");
         }
+    }
+
+    /// Своему движку нужны веса, словарь и `config.json` (без него декодер
+    /// ограничился бы тремя токенами на кадр) — и ничего из ONNX.
+    #[test]
+    fn каталог_своего_движка_v4_содержит_все_файлы() {
+        let spec = find("gigaam-v4-e2e-rnnt-c").expect("модели нет в каталоге");
+        assert_eq!(spec.engine, Engine::GigaAm);
+        let names: Vec<&str> = spec.files.iter().map(|f| f.name).collect();
+        assert_eq!(
+            names,
+            [
+                crate::gigaam_native::WEIGHTS_FILE,
+                crate::gigaam::V4_RNNT_VOCAB_FILE,
+                crate::gigaam::CONFIG_FILE,
+            ]
+        );
     }
 
     /// tinyasr — третий движок, и его файлы каталог обязан скачивать целиком:
