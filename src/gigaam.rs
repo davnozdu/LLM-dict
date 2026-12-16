@@ -102,7 +102,9 @@ fn max_tokens_per_step(dir: &Path) -> usize {
 }
 
 pub struct GigaAm {
-    preprocessor: Session,
+    /// Препроцессор ONNX нужен только пути через ONNX Runtime: свой движок
+    /// считает признаки сам.
+    preprocessor: Option<Session>,
     model: AcousticModel,
     vocab: Vocab,
     /// Сколько токенов разрешено на кадр в RNN-T. У v3 три, у v4 десять;
@@ -117,6 +119,8 @@ pub struct GigaAm {
 enum AcousticModel {
     Ctc(Session),
     Rnnt(Box<Rnnt>),
+    /// Свой движок на C (`native/gigaam`): веса через mmap, без ONNX Runtime.
+    Native(crate::gigaam_native::Native),
 }
 
 struct Rnnt {
@@ -336,6 +340,25 @@ impl GigaAm {
                 .with_context(|| format!("не прочитать {}", vocab_path.display()))?,
         )?;
 
+        // Свой движок берётся, когда рядом лежит его файл весов (пока только
+        // у v4 RNN-T). Не открылся — остаётся путь через ONNX Runtime.
+        let native_path = dir.join(crate::gigaam_native::WEIGHTS_FILE);
+        if rnnt && native_path.is_file() {
+            match crate::gigaam_native::Native::load(&native_path) {
+                Ok(native) => {
+                    return Ok(Self {
+                        preprocessor: None,
+                        model: AcousticModel::Native(native),
+                        vocab,
+                        max_tokens: max_tokens_per_step(dir),
+                        ctc_output: files.ctc_output,
+                        formatter: None,
+                    })
+                }
+                Err(e) => log::warn!("{e:#}; распознаю через ONNX Runtime"),
+            }
+        }
+
         let preprocessor = Session::builder()?
             .commit_from_memory(PREPROCESSOR)
             .context("не собрать препроцессор GigaAM")?;
@@ -356,7 +379,7 @@ impl GigaAm {
         };
 
         Ok(Self {
-            preprocessor,
+            preprocessor: Some(preprocessor),
             model,
             vocab,
             max_tokens: max_tokens_per_step(dir),
@@ -398,11 +421,27 @@ impl GigaAm {
             bail!("запись слишком короткая для распознавания");
         }
 
+        if let AcousticModel::Native(native) = &mut self.model {
+            let ids = native.transcribe(samples, self.max_tokens)?;
+            if let Some(&bad) = ids.iter().find(|&&id| id >= self.vocab.tokens.len()) {
+                bail!("свой движок GigaAM вернул токен {bad} вне словаря");
+            }
+            let tokens: Vec<&str> = ids
+                .iter()
+                .map(|&id| self.vocab.tokens[id].as_str())
+                .collect();
+            return Ok(assemble(&tokens));
+        }
+        let preprocessor = self
+            .preprocessor
+            .as_mut()
+            .context("нет препроцессора GigaAM")?;
+
         // Признаки считает отдельная сессия, поэтому её выход надо скопировать:
         // дальше заимствование препроцессора закончится, а данные нужны.
         let (features, feature_lengths) = {
             let samples_len = samples.len() as i64;
-            let outputs = self.preprocessor.run(ort::inputs![
+            let outputs = preprocessor.run(ort::inputs![
                 "waveforms" => Tensor::from_array((vec![1, samples_len], samples.to_vec()))?,
                 "waveforms_lens" => Tensor::from_array((vec![1], vec![samples_len]))?
             ])?;
@@ -433,6 +472,7 @@ impl GigaAm {
             AcousticModel::Rnnt(model) => {
                 model.transcribe(features, feature_lengths, &self.vocab, self.max_tokens)?
             }
+            AcousticModel::Native(_) => unreachable!("свой движок разобран выше"),
         };
         let tokens: Vec<&str> = ids
             .iter()

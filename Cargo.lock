@@ -2801,11 +2801,12 @@ dependencies = [
 
 [[package]]
 name = "llm-dict"
-version = "0.16.22"
+version = "0.16.23"
 dependencies = [
  "anyhow",
  "arboard",
  "block2 0.6.2",
+ "cc",
  "chrono",
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",

@@ -16,6 +16,7 @@ mod focus;
 mod fonts;
 mod gigaam;
 mod gigaam_format;
+mod gigaam_native;
 mod history;
 mod hotkey;
 mod insert;

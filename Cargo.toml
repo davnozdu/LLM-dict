@@ -1,6 +1,6 @@
 [package]
 name = "llm-dict"
-version = "0.16.22"
+version = "0.16.23"
 edition = "2021"
 rust-version = "1.82"
 description = "Диктовка через LLM: горячая клавиша, распознавание речи в облаке, вставка под курсором"
@@ -58,6 +58,9 @@ llama-cpp-2 = { version = "0.1.155", default-features = false, features = ["meta
 tiny_http = "0.12"
 tempfile = "3"
 tokio = { version = "1", features = ["rt", "time"] }
+
+[build-dependencies]
+cc = "1.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = "0.25"
