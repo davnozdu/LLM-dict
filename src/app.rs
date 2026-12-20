@@ -1654,6 +1654,14 @@ impl App {
                  запуска будет заметно дольше остальных.",
             );
 
+            ui.add_space(8.0);
+            if ui.checkbox(&mut self.cfg.stt.noise_suppression, "Шумоподавление Fast-DPDFNet").changed()
+                && self.cfg.stt.noise_suppression {
+                crate::denoise::warmup();
+            }
+            ui.weak("Очищает звук локально во время записи. При перегрузке используется исходная запись. \
+                     Точность зависит от шума и выбранной модели распознавания.");
+
             // --- локальная обработка текста ---
             ui.add_space(12.0);
             ui.separator();

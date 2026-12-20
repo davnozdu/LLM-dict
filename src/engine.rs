@@ -322,6 +322,9 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
 
     {
         let cfg = shared.config_snapshot();
+        if cfg.stt.noise_suppression {
+            crate::denoise::warmup();
+        }
         if cfg.stt.preload_local && cfg.stt.engine.is_local() {
             let (engine, id) = crate::stt::selected(&cfg.stt);
             shared.set_stage(Stage::LoadingModel);
@@ -406,7 +409,7 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
             HotKeyEvent::CancelRecording => {
                 shared.hotkey_state.set_recording(false);
                 if let Some(rec) = recording.take() {
-                    let _ = rec.finish();
+                    rec.cancel();
                     shared.notify("Диктовка отменена");
                 }
                 shared.set_stage(Stage::Idle);
@@ -426,7 +429,7 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
 
             HotKeyEvent::Action(id) if id == PASTE_LAST_ACTION_ID => {
                 if let Some(rec) = recording.take() {
-                    let _ = rec.finish();
+                    rec.cancel();
                     shared.hotkey_state.set_recording(false);
                 }
                 paste_last(&shared);
@@ -438,7 +441,7 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
                 // Запись могла успеть начаться по более короткому сочетанию,
                 // и в режиме переключателя она бы так и осталась включённой.
                 if let Some(rec) = recording.take() {
-                    let _ = rec.finish();
+                    rec.cancel();
                     shared.hotkey_state.set_recording(false);
                     shared.set_stage(Stage::Idle);
                 }
@@ -542,7 +545,10 @@ impl DictationDelay {
 
 fn begin_recording(shared: &Shared) -> Option<audio::Recording> {
     shared.set_stage(Stage::Recording);
-    match audio::start(shared.level.clone()) {
+    match audio::start(
+        shared.level.clone(),
+        shared.config_snapshot().stt.noise_suppression,
+    ) {
         Ok(rec) => {
             shared.set_error(None);
             if shared.config_snapshot().general.play_sounds {

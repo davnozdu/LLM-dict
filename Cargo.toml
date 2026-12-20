@@ -1,6 +1,6 @@
 [package]
 name = "llm-dict"
-version = "0.16.24"
+version = "0.16.25"
 edition = "2021"
 rust-version = "1.82"
 description = "Диктовка через LLM: горячая клавиша, распознавание речи в облаке, вставка под курсором"
@@ -13,6 +13,8 @@ egui = "0.36"
 tray-icon = "0.24"
 cpal = "0.18"
 hound = "3.5"
+rustfft = "6.4"
+base64 = "0.22"
 arboard = "3.6"
 keyring = { version = "4.2", features = ["apple-native-keyring-store"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "blocking", "rustls", "webpki-roots", "charset", "http2"] }

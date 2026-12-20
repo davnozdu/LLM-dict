@@ -2801,10 +2801,11 @@ dependencies = [
 
 [[package]]
 name = "llm-dict"
-version = "0.16.24"
+version = "0.16.25"
 dependencies = [
  "anyhow",
  "arboard",
+ "base64 0.22.1",
  "block2 0.6.2",
  "cc",
  "chrono",
@@ -2827,6 +2828,7 @@ dependencies = [
  "parakeet-rs",
  "reqwest",
  "rfd",
+ "rustfft",
  "serde",
  "serde_json",
  "tempfile",

@@ -79,6 +79,8 @@ impl ClipboardMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SttConfig {
+    /// Очистка микрофона Fast-DPDFNet во время записи, локально.
+    pub noise_suppression: bool,
     /// Чем распознавать по умолчанию.
     pub engine: Engine,
     /// Чей адрес стоит в `base_url`. От этого зависит, под каким именем лежит
@@ -116,6 +118,7 @@ pub struct SttConfig {
 impl Default for SttConfig {
     fn default() -> Self {
         Self {
+            noise_suppression: false,
             engine: Engine::Cloud,
             provider: Provider::Groq,
             fallback: None,

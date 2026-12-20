@@ -33,5 +33,8 @@ if [[ "$DEV" == "--dev" ]]; then
 fi
 
 cp "$ROOT/build/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+mkdir -p "$APP/Contents/Resources/Licenses/Fast-DPDFNet"
+cp "$ROOT/assets/denoise/LICENSE" "$ROOT/assets/denoise/NOTICE.md" \
+    "$APP/Contents/Resources/Licenses/Fast-DPDFNet/"
 
 echo "собрано: $APP"

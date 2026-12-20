@@ -1,5 +1,13 @@
 # Сторонние файлы
 
+## denoise/model.onnx
+
+Fast-DPDFNet на основе весов Ceva DPDFNet baseline, INT8, блоки по 100 мс.
+Модель встроена в бинарник; движок работает через существующий ONNX Runtime.
+Лицензия Apache-2.0, источники и изменения — в [denoise/NOTICE.md](denoise/NOTICE.md).
+Пересборка: `python3 tools/export_denoise.py`. Проверка нативного DSP относительно
+Python: `python3 tools/verify_denoise.py`, затем команда теста из этого скрипта.
+
 ## gigaam_v3.onnx
 
 Препроцессор GigaAM v3: считает лог-мел-признаки из сырых сэмплов 16 кГц.

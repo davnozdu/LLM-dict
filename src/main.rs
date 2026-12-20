@@ -11,6 +11,7 @@ mod clipboard;
 mod config;
 mod config_writer;
 mod conflicts;
+mod denoise;
 mod engine;
 mod focus;
 mod fonts;
@@ -425,6 +426,33 @@ fn main() -> eframe::Result<()> {
     logging::init();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 4 && args[1] == "--denoise" {
+        let result = (|| -> anyhow::Result<()> {
+            let samples = audio::read_wav(&args[2])?;
+            let started = std::time::Instant::now();
+            let mut cleaner = denoise::Denoiser::load()?;
+            println!(
+                "Загрузка и прогрев: {:.1} мс",
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+            let started = std::time::Instant::now();
+            let clean = cleaner.enhance(&samples)?;
+            let elapsed = started.elapsed().as_secs_f64();
+            std::fs::write(&args[3], audio::to_wav(&clean)?)?;
+            println!(
+                "{:.2} с звука: {:.1} мс ({:.1}x реального времени)",
+                audio::duration_secs(&samples),
+                elapsed * 1000.0,
+                audio::duration_secs(&samples) as f64 / elapsed.max(1e-9)
+            );
+            Ok(())
+        })();
+        if let Err(e) = result {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.len() >= 3 && args[1] == "--bench" {
         return run_bench(&args[2], args.get(3).map(|s| s.as_str()));
     }

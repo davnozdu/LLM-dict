@@ -25,7 +25,7 @@ impl Level {
 }
 
 pub struct Recording {
-    stop_tx: Sender<()>,
+    stop_tx: Sender<bool>,
     done_rx: Receiver<Vec<f32>>,
     started: std::time::Instant,
     level: Arc<Level>,
@@ -40,8 +40,14 @@ const SILENCE_LEVEL: f32 = 0.02;
 impl Recording {
     /// Останавливает запись и отдаёт накопленные сэмплы (16 кГц, моно, f32).
     pub fn finish(self) -> Vec<f32> {
-        let _ = self.stop_tx.send(());
+        let _ = self.stop_tx.send(true);
         self.done_rx.recv().unwrap_or_default()
+    }
+
+    /// Отменяет запись без ожидания финальной очистки.
+    pub fn cancel(self) {
+        let _ = self.stop_tx.send(false);
+        let _ = self.done_rx.recv();
     }
 
     /// Причина оборвать запись, если она есть.
@@ -119,9 +125,12 @@ impl Downmix {
     }
 }
 
-pub fn start(level: Arc<Level>) -> Result<Recording> {
+pub fn start(level: Arc<Level>, noise_suppression: bool) -> Result<Recording> {
+    let denoise = noise_suppression
+        .then(crate::denoise::Stream::start)
+        .flatten();
     let level_out = level.clone();
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (stop_tx, stop_rx) = mpsc::channel::<bool>();
     let (done_tx, done_rx) = mpsc::channel::<Vec<f32>>();
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
@@ -210,7 +219,40 @@ pub fn start(level: Arc<Level>) -> Result<Recording> {
         };
 
         let _ = ready_tx.send(Ok(()));
-        let _ = stop_rx.recv();
+        // The callback only captures audio. Feed inference from this recording
+        // thread, in bounded 100 ms messages, while retaining the original PCM.
+        let mut denoise = denoise;
+        let mut sent = 0;
+        let keep = loop {
+            if denoise.is_none() {
+                break stop_rx.recv().unwrap_or(false);
+            }
+            match stop_rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(keep) => break keep,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(cleaner) = denoise.as_mut() {
+                let fresh = buffer
+                    .lock()
+                    .map(|b| {
+                        let end =
+                            sent + (b.len() - sent) / crate::denoise::CHUNK * crate::denoise::CHUNK;
+                        let fresh = b[sent..end].to_vec();
+                        sent = end;
+                        fresh
+                    })
+                    .unwrap_or_default();
+                for chunk in fresh.chunks(crate::denoise::CHUNK) {
+                    if !cleaner.push(chunk.to_vec()) {
+                        break;
+                    }
+                }
+                if !cleaner.is_active() {
+                    denoise = None;
+                }
+            }
+        };
         drop(stream);
         level.set(0.0);
 
@@ -218,6 +260,21 @@ pub fn start(level: Arc<Level>) -> Result<Recording> {
             .lock()
             .map(|mut b| std::mem::take(&mut *b))
             .unwrap_or_default();
+        if !keep {
+            drop(denoise);
+            let _ = done_tx.send(Vec::new());
+            return;
+        }
+        let samples = if let Some(mut cleaner) = denoise {
+            for chunk in samples[sent..].chunks(crate::denoise::CHUNK) {
+                if !cleaner.push(chunk.to_vec()) {
+                    break;
+                }
+            }
+            cleaner.finish(samples)
+        } else {
+            samples
+        };
         let _ = done_tx.send(samples);
     });
 
@@ -325,7 +382,7 @@ mod tests {
         for run in 0..RUNS {
             let level = std::sync::Arc::new(super::Level::default());
             let started = std::time::Instant::now();
-            let rec = match super::start(level) {
+            let rec = match super::start(level, false) {
                 Ok(rec) => rec,
                 Err(e) => panic!("микрофон не открылся: {e}"),
             };
