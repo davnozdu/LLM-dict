@@ -243,7 +243,7 @@ impl Shared {
         *self.stage.lock().unwrap()
     }
 
-    fn set_stage(&self, s: Stage) {
+    pub fn set_stage(&self, s: Stage) {
         self.hotkey_state
             .set_busy(!matches!(s, Stage::Idle | Stage::Recording));
         *self.stage.lock().unwrap() = s;
@@ -919,6 +919,15 @@ fn process(
     cfg: &Config,
     samples: Vec<f32>,
 ) -> anyhow::Result<Outcome> {
+    let samples = if cfg.stt.voice_filter_enabled {
+        cfg.stt
+            .voice_profile
+            .as_deref()
+            .map(|profile| crate::voice::filter_samples(&samples, profile, cfg.stt.voice_threshold))
+            .unwrap_or(samples)
+    } else {
+        samples
+    };
     let duration_secs = audio::duration_secs(&samples);
     shared.set_stage(Stage::Transcribing);
     let (raw_text, used_engine) = recognize(shared, local, cfg, &samples)?;

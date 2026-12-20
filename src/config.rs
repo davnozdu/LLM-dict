@@ -113,6 +113,12 @@ pub struct SttConfig {
     pub gigaam_formatting: bool,
     /// Загружать локальную модель при запуске, не дожидаясь первой диктовки.
     pub preload_local: bool,
+    /// Нормализованный локальный отпечаток голоса для отсева речи из видео.
+    pub voice_profile: Option<Vec<f32>>,
+    /// Минимальное сходство окна записи с отпечатком (0.70..0.99).
+    pub voice_threshold: f32,
+    /// Применять профиль к обычным диктовкам.
+    pub voice_filter_enabled: bool,
 }
 
 impl Default for SttConfig {
@@ -131,6 +137,9 @@ impl Default for SttConfig {
             tinyasr_model: "tinyasr-en-ru-uk".into(),
             gigaam_formatting: true,
             preload_local: true,
+            voice_profile: None,
+            voice_threshold: 0.86,
+            voice_filter_enabled: false,
         }
     }
 }

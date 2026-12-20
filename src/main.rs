@@ -39,6 +39,7 @@ mod theme;
 mod tinyasr_asr;
 mod typography;
 mod updater;
+mod voice;
 
 use std::sync::Arc;
 

@@ -192,6 +192,7 @@ pub struct App {
     model_fetch: Option<ModelFetch>,
     /// Ключи поставщиков в полях ввода.
     provider_keys: HashMap<Provider, String>,
+    voice_enrollment: Option<Receiver<Result<Vec<f32>, String>>>,
 }
 
 /// Для какой настройки прямо сейчас набирается сочетание клавиш.
@@ -320,6 +321,7 @@ impl App {
             provider_models: HashMap::new(),
             model_fetch: None,
             provider_keys: HashMap::new(),
+            voice_enrollment: None,
         }
     }
 
@@ -404,6 +406,55 @@ impl App {
                 Err(e) => self.toast(format!("Не перенести ключи: {e}")),
             }
         }
+    }
+
+    fn poll_voice_enrollment(&mut self) {
+        let Some(rx) = &self.voice_enrollment else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(profile)) => {
+                self.cfg.stt.voice_profile = Some(profile);
+                self.voice_enrollment = None;
+                self.shared.set_stage(Stage::Idle);
+                self.toast("Образец голоса сохранён локально");
+            }
+            Ok(Err(e)) => {
+                self.voice_enrollment = None;
+                self.shared.set_stage(Stage::Idle);
+                self.toast(format!("Не записать образец: {e}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.voice_enrollment = None;
+                self.shared.set_stage(Stage::Idle);
+                self.toast("Запись образца завершилась с ошибкой");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn start_voice_enrollment(&mut self) {
+        if self.voice_enrollment.is_some() || self.shared.stage() != Stage::Idle {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.voice_enrollment = Some(rx);
+        let shared = self.shared.clone();
+        let denoise = self.cfg.stt.noise_suppression;
+        shared.set_stage(Stage::Recording);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Vec<f32>, String> {
+                let rec = crate::audio::start(shared.level.clone(), denoise)
+                    .map_err(|e| e.to_string())?;
+                std::thread::sleep(Duration::from_secs(5));
+                let samples = rec.finish();
+                crate::voice::profile_from_samples(&samples)
+                    .ok_or_else(|| "в записи слишком мало разборчивой речи".to_string())
+            })();
+            let _ = tx.send(result);
+            shared.wake_ui();
+        });
+        self.toast("Говорите 5 секунд прямо в микрофон…");
     }
 
     /// Иконка в панели: цвет кружка = стадия работы.
@@ -747,6 +798,7 @@ impl eframe::App for App {
     /// работать в фоне: значок в панели и плашка у курсора.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_config();
+        self.poll_voice_enrollment();
         if self.key_migration.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -967,7 +1019,10 @@ impl eframe::App for App {
         // что приложение читает только две.
         if self.capture_target.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
-        } else if self.shared.stage().is_busy() || self.model_check.is_some() {
+        } else if self.shared.stage().is_busy()
+            || self.model_check.is_some()
+            || self.voice_enrollment.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(60));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -1661,6 +1716,28 @@ impl App {
             }
             ui.weak("Очищает звук локально во время записи. При перегрузке используется исходная запись. \
                      Точность зависит от шума и выбранной модели распознавания.");
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Распознавание именно вашего голоса").strong());
+            ui.weak("Запишите образец в тихом месте. Во время диктовки приложение будет отбрасывать непохожие фрагменты речи — например, голос из видео. Образец хранится только на этом компьютере.");
+            ui.horizontal(|ui| {
+                let recording = self.voice_enrollment.is_some();
+                if ui.add_enabled(!recording && self.shared.stage() == Stage::Idle,
+                    egui::Button::new(if recording { "Идёт запись…" } else { "Записать образец голоса" })).clicked() {
+                    self.start_voice_enrollment();
+                }
+                if self.cfg.stt.voice_profile.is_some() && ui.button("Удалить образец").clicked() {
+                    self.cfg.stt.voice_profile = None;
+                    self.cfg.stt.voice_filter_enabled = false;
+                }
+            });
+            if self.cfg.stt.voice_profile.is_some() {
+                ui.checkbox(&mut self.cfg.stt.voice_filter_enabled, "Фильтровать чужую речь");
+                labeled(ui, "Чувствительность", |ui| {
+                    ui.add(egui::Slider::new(&mut self.cfg.stt.voice_threshold, 0.70..=0.99));
+                });
+                ui.weak("Выше — строже фильтр, но возрастает риск потерять тихую речь.");
+            }
 
             // --- локальная обработка текста ---
             ui.add_space(12.0);
