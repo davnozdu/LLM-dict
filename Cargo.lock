@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "llm-dict"
-version = "0.16.26"
+version = "0.16.27"
 dependencies = [
  "anyhow",
  "arboard",

@@ -923,8 +923,10 @@ fn process(
         cfg.stt
             .voice_profile
             .as_deref()
-            .map(|profile| crate::voice::filter_samples(&samples, profile, cfg.stt.voice_threshold))
-            .unwrap_or(samples)
+            .and_then(|profile| {
+                crate::voice::filter_samples(&samples, profile, cfg.stt.voice_threshold)
+            })
+            .ok_or_else(|| anyhow::anyhow!("Голос не совпал с образцом или запись слишком тихая"))?
     } else {
         samples
     };

@@ -85,9 +85,9 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 
 /// Оставляет только окна, похожие на записанный голос. Тишина сохраняется,
 /// чтобы слова на границах окон не слипались.
-pub fn filter_samples(samples: &[f32], profile: &[f32], threshold: f32) -> Vec<f32> {
-    if profile.len() != BANDS + 2 || samples.len() < WINDOW {
-        return samples.to_vec();
+pub fn filter_samples(samples: &[f32], profile: &[f32], threshold: f32) -> Option<Vec<f32>> {
+    if profile.len() != BANDS + 2 {
+        return None;
     }
     let mut out = vec![0.0; samples.len()];
     let mut any = false;
@@ -105,16 +105,25 @@ pub fn filter_samples(samples: &[f32], profile: &[f32], threshold: f32) -> Vec<f
         }
         pos += STEP;
     }
-    if any {
-        out
-    } else {
-        samples.to_vec()
-    }
+    any.then_some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_unmatched_audio_even_for_short_clips() {
+        for len in [8000, 32000] {
+            let audio: Vec<_> = (0..len).map(|i| (i as f32 * 0.08).sin() * 0.2).collect();
+            let profile = profile_from_samples(&audio).unwrap();
+            let mut other = vec![0.0; BANDS + 2];
+            other[BANDS - 1] = 1.0;
+            assert!(filter_samples(&audio, &other, 0.86).is_none());
+            assert!(filter_samples(&audio, &[], 0.86).is_none());
+            assert_eq!(filter_samples(&audio, &profile, 0.86).unwrap(), audio);
+        }
+    }
+
     #[test]
     fn profile_is_created_for_speech_like_signal() {
         let samples: Vec<f32> = (0..32_000).map(|i| (i as f32 * 0.03).sin() * 0.2).collect();
