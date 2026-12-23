@@ -1,0 +1,49 @@
+name: retry-no-runner
+
+# GitHub иногда не успевает выдать раннер macOS arm64: задача 15 минут висит
+# в очереди и снимается с пометкой «The job was not acquired by Runner of type
+# hosted even after multiple attempts», хотя код тут ни при чём. Этот workflow
+# перезапускает такую сборку сам. Отмены вручную и настоящие ошибки не трогает.
+#
+# workflow_run срабатывает только с версии файла в основной ветке.
+
+on:
+  workflow_run:
+    workflows: [build]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    # Не больше трёх автоматических перезапусков на одну сборку.
+    if: github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.run_attempt <= 3
+    runs-on: ubuntu-latest
+    steps:
+      - name: Перезапуск, если раннер так и не выдали
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          no_runner=0
+          jobs="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "cancelled" and .runner_name == "") | .id')"
+          for job in $jobs; do
+            if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' \
+                | grep -q 'not acquired by Runner'; then
+              no_runner=1
+            fi
+          done
+
+          if [[ "$no_runner" != 1 ]]; then
+            echo "Отмена не из-за нехватки раннеров — ничего не делаю."
+            exit 0
+          fi
+
+          echo "Раннер не выдали (попытка $ATTEMPT), перезапускаю сборку $RUN_ID."
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
