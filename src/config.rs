@@ -115,10 +115,25 @@ pub struct SttConfig {
     pub preload_local: bool,
     /// Нормализованный локальный отпечаток голоса для отсева речи из видео.
     pub voice_profile: Option<Vec<f32>>,
-    /// Минимальное сходство окна записи с отпечатком (0.70..0.99).
-    pub voice_threshold: f32,
+    /// Сходство с отпечатком, ниже которого фраза считается чужой. Имя новое:
+    /// у прежнего `voice_threshold` была другая шкала.
+    pub speaker_threshold: f32,
     /// Применять профиль к обычным диктовкам.
     pub voice_filter_enabled: bool,
+    /// Личный словарь, см. `crate::dictionary`.
+    pub dictionary: String,
+    /// Пополнять словарь и подбирать пунктуацию по исправлениям.
+    pub learn: bool,
+    /// Замечать правки в поле, куда вставлена диктовка.
+    pub learn_from_field: bool,
+    /// Замены, которые уже добавлялись сами: удалённая пользователем не вернётся.
+    pub learned: Vec<String>,
+    /// Подобранный запас, с которым модель правки меняет текст.
+    pub edit_margin: f32,
+    /// На скольких проверенных текстах он подбирался.
+    pub edit_margin_texts: usize,
+    /// Сохранять звук диктовок для проверки качества.
+    pub save_samples: bool,
 }
 
 impl Default for SttConfig {
@@ -138,8 +153,15 @@ impl Default for SttConfig {
             gigaam_formatting: true,
             preload_local: true,
             voice_profile: None,
-            voice_threshold: 0.86,
+            speaker_threshold: crate::voice::DEFAULT_THRESHOLD,
             voice_filter_enabled: false,
+            dictionary: String::new(),
+            learn: true,
+            learn_from_field: false,
+            learned: Vec::new(),
+            edit_margin: crate::gigaam_format::MIN_EDIT_MARGIN,
+            edit_margin_texts: 0,
+            save_samples: false,
         }
     }
 }
@@ -249,8 +271,10 @@ pub struct GeneralConfig {
     pub play_sounds: bool,
     /// Возвращать в буфер обмена то, что там было до вставки.
     pub restore_clipboard: bool,
-    /// Сколько записей диктовки хранить.
+    /// Сколько записей диктовки показывать.
     pub history_limit: usize,
+    /// Сколько дней хранить диктовки на диске. Ноль — не выбрасывать.
+    pub history_days: u32,
     /// Предел длины одной диктовки в секундах. Запись оборвётся сама, даже
     /// если клавишу зажали и забыли.
     pub max_recording_secs: u32,
@@ -314,6 +338,7 @@ impl Default for GeneralConfig {
             play_sounds: false,
             restore_clipboard: true,
             history_limit: 200,
+            history_days: 180,
             max_recording_secs: 60,
             silence_stop_secs: 4,
             show_overlay: true,

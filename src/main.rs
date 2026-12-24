@@ -6,12 +6,14 @@ mod app;
 mod appicon;
 mod audio;
 mod autostart;
+mod beam;
 mod binding;
 mod clipboard;
 mod config;
 mod config_writer;
 mod conflicts;
 mod denoise;
+mod dictionary;
 mod engine;
 mod focus;
 mod fonts;
@@ -22,6 +24,7 @@ mod gigaam_native;
 mod history;
 mod hotkey;
 mod insert;
+mod learning;
 mod local_llm;
 mod logging;
 mod macos;
@@ -33,6 +36,8 @@ mod permissions;
 mod persistence;
 mod provider;
 mod providers;
+mod quality;
+mod samples;
 mod server;
 mod stt;
 mod text_guard;
@@ -102,9 +107,9 @@ fn run_bench(path: &str, language: Option<&str>) -> eframe::Result<()> {
                 let rt = audio::duration_secs(&samples) / secs.max(0.001);
                 println!("{label}: {secs:.2} с ({rt:.1}x реального времени)");
                 println!("  → {text}\n");
-                if engine == models::Engine::GigaAm && cfg.stt.gigaam_formatting {
-                    let formatted = local.format_dictation(&cfg.stt, engine, &text);
-                    println!("  Оформление: {formatted}\n");
+                let polished = local.polish(&cfg.stt, engine, &text);
+                if polished != text {
+                    println!("  Итог: {polished}\n");
                 }
             }
             Err(e) => println!("{label}: ошибка — {e}\n"),
@@ -450,6 +455,16 @@ fn main() -> eframe::Result<()> {
             Ok(())
         })();
         if let Err(e) = result {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if args.len() >= 2 && args[1] == "--quality" {
+        let dir = args
+            .get(2)
+            .map_or_else(samples::dir, std::path::PathBuf::from);
+        if let Err(e) = quality::run(&config::Config::load(), &dir) {
             eprintln!("{e:#}");
             std::process::exit(1);
         }

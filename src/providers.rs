@@ -182,8 +182,9 @@ pub fn transcribe(cfg: &SttConfig, api_key: &str, wav: Vec<u8>) -> Result<String
     if lang != "auto" {
         form = form.text("language", lang.to_string());
     }
-    if !cfg.prompt.trim().is_empty() {
-        form = form.text("prompt", cfg.prompt.trim().to_string());
+    let prompt = with_terms(&cfg.prompt, &cfg.dictionary);
+    if !prompt.is_empty() {
+        form = form.text("prompt", prompt);
     }
 
     let api_key = api_key.trim();
@@ -220,6 +221,18 @@ struct ChatMessage {
 
 /// Один запрос к модели: системный промпт плюс текст пользователя.
 /// Используется действиями над выделенным текстом.
+/// Подсказка облаку: своя и термины личного словаря.
+fn with_terms(prompt: &str, dictionary: &str) -> String {
+    let terms = crate::dictionary::Dictionary::parse(dictionary)
+        .terms
+        .join(", ");
+    match (prompt.trim(), terms.is_empty()) {
+        (prompt, true) => prompt.to_owned(),
+        ("", false) => terms,
+        (prompt, false) => format!("{prompt} {terms}"),
+    }
+}
+
 pub fn run_prompt(
     endpoint: &crate::provider::Endpoint,
     api_key: &str,

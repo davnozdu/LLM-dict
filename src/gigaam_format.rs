@@ -25,9 +25,15 @@ const CHUNK_MAX_WORDS: usize = 60;
 const MAX_INPUT_TOKENS: usize = 400;
 /// Насколько модель должна быть увереннее в правке, чем в исходном токене
 /// (разница логитов). Масштаб выхода у каждого экспорта свой: у stage 5 логиты
-/// уменьшены в √512 раз, и это порог 1,0 в обычных единицах. При смене модели
-/// порог нужно подобрать заново — в чужом масштабе он отключит все правки.
-const MIN_EDIT_MARGIN: f32 = 0.044_194_174;
+/// уменьшены в √512 раз, и это порог 2,0 в обычных единицах: на 300 фразах со
+/// стёртыми запятыми верных вставок 96% против 94% при пороге 1,0, а найденных —
+/// 90% против 92%. При смене модели порог нужно подобрать заново — в чужом
+/// масштабе он отключит все правки.
+pub const MIN_EDIT_MARGIN: f32 = 0.088_388_35;
+
+pub fn lexicon(dir: &Path) -> Result<crate::text_guard::Lexicon> {
+    crate::text_guard::Lexicon::load(&dir.join(LEXICON)).context("словарь модели правки")
+}
 
 pub struct Formatter {
     tokenizer: Tokenizer,
@@ -56,18 +62,17 @@ impl Formatter {
             tokenizer,
             encoder: session(ENCODER)?,
             decoder: session(DECODER)?,
-            lexicon: crate::text_guard::Lexicon::load(&dir.join(LEXICON))
-                .context("словарь модели правки")?,
+            lexicon: lexicon(dir)?,
         })
     }
 
-    pub fn format(&mut self, text: &str) -> Result<String> {
+    pub fn format(&mut self, text: &str, margin: f32) -> Result<String> {
         if text.trim().is_empty() {
             return Ok(text.to_owned());
         }
         let mut out = Vec::new();
         for chunk in chunks(text) {
-            let fixed = self.correct(&chunk, MIN_EDIT_MARGIN)?;
+            let fixed = self.correct(&chunk, margin)?;
             out.push(crate::text_guard::merge(
                 &chunk,
                 &fixed,
@@ -75,6 +80,24 @@ impl Formatter {
             ));
         }
         Ok(out.join(" "))
+    }
+
+    /// Подбирает запас правки по проверенным текстам, см. `crate::learning`.
+    pub fn tune(&mut self, texts: &[(String, String)], current: f32) -> Result<f32> {
+        let mut margins: Vec<f32> = [0.5, 1.0, 1.5, 2.0].map(|k| k * MIN_EDIT_MARGIN).to_vec();
+        if !margins.contains(&current) {
+            margins.push(current);
+        }
+        let mut scores = Vec::new();
+        for margin in margins {
+            let mut errors = 0;
+            for (raw, truth) in texts {
+                errors += crate::learning::mistakes(truth, &self.format(raw, margin)?);
+            }
+            scores.push((margin, errors));
+        }
+        log::info!("подбор запаса правки: {scores:?}");
+        Ok(crate::learning::best_margin(current, &scores))
     }
 
     /// Декодирование T5 с исходным текстом в роли черновика. Ответ почти всегда
@@ -512,5 +535,29 @@ mod tests {
             }
         }
         assert_eq!(mismatches, 0);
+    }
+
+    /// Что новая правка меняет в уже сделанных диктовках: печатает расхождения
+    /// с тем, что вставила прежняя версия.
+    #[test]
+    #[ignore = "просмотр: нужны CORRECTOR_DIR и CORRECTOR_HISTORY (history.jsonl)"]
+    fn compares_with_past_dictations() {
+        let mut f = Formatter::load(Path::new(&std::env::var("CORRECTOR_DIR").unwrap())).unwrap();
+        let rows = std::fs::read_to_string(std::env::var("CORRECTOR_HISTORY").unwrap()).unwrap();
+        let (mut n, mut edited) = (0, 0);
+        for row in rows.lines() {
+            let row: crate::history::Entry = serde_json::from_str(row).unwrap();
+            if row.raw_text.is_empty() {
+                continue;
+            }
+            let out = f.format(&row.raw_text, MIN_EDIT_MARGIN).unwrap();
+            let out = crate::typography::normalize(&out);
+            n += 1;
+            edited += usize::from(out != row.raw_text);
+            if out != row.final_text {
+                println!("было  {}\nстало {out}\n", row.final_text);
+            }
+        }
+        println!("диктовок {n}, правлено {edited}");
     }
 }

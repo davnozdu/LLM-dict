@@ -7,17 +7,17 @@
 //!
 //! - знаки препинания и регистр — да;
 //! - опечатка или окончание: та же первая буква, не больше двух правок — да;
-//!   но словарное слово можно заменить только формой того же слова (лемма из
-//!   словаря OpenCorpora): «уменьшение» → «уменьшению» — да, «арбитр» → «арбитраж» — нет;
+//!   но только у незнакомого слова: словарное (OpenCorpora) GigaAM расслышала
+//!   верно чаще, чем модель правки угадывает его форму;
 //! - «е» → «ё» — да;
 //! - кириллица → название латиницей с похожей транслитерацией («гитхаб» → «GitHub») — да;
 //! - выбросить слово — только повтор соседнего (заикание);
-//! - новое слово или кавычки, которых не было, — нет;
+//! - новое слово или кавычки, которых не было, — нет; продиктованные кавычки остаются;
 //! - конечный знак остаётся исходным; к оборванной фразе можно добавить только «?»;
 //! - зацикливание или раздувание текста — откат к исходному.
 //!
-//! Правила те же, что в `autotrain/guard.py` репозитория speechcorrector, где на них
-//! считаются метрики.
+//! Правила повторяют `autotrain/guard.py` репозитория speechcorrector, кроме двух,
+//! введённых в 0.17.0: словарные слова не меняются совсем, кавычки сохраняются.
 
 /// Словарь русских словоформ: форма (строчные, «ё» → «е», без знаков) → до трёх
 /// лемм, упакованных по 21 бит. Собран из словаря OpenCorpora (pymorphy3).
@@ -32,33 +32,28 @@ impl Lexicon {
         Ok(Self(fst::Map::new(bytes)?))
     }
 
-    fn lemmas(&self, key: &str) -> Option<Vec<u64>> {
-        let mut v = self.0.get(key)?;
-        let mut ids = Vec::with_capacity(3);
-        while v > 0 {
-            ids.push(v & 0x1f_ffff);
-            v >>= 21;
-        }
-        Some(ids)
+    /// Можно ли заменить слово `raw` на `out`: незнакомое слово (вероятная ошибка
+    /// распознавания) — можно, словарное — нет, кроме «е» → «ё».
+    ///
+    /// Раньше разрешались формы той же леммы. На живых диктовках это портило
+    /// чаще, чем чинило («подключил» → «подключили», «копии старые» → «копии
+    /// старых»), а уверенность модели в хороших и плохих заменах одинакова,
+    /// так что порогом их не разделить.
+    pub fn contains(&self, word: &str) -> bool {
+        self.0.contains_key(word)
     }
 
-    /// Можно ли заменить слово `raw` на `out`: незнакомое слово (вероятная ошибка
-    /// распознавания) — можно, словарное — только формой той же леммы.
     fn allows(&self, raw: &str, out: &str) -> bool {
         let (a, b) = (core(raw).replace('ё', "е"), core(out).replace('ё', "е"));
         if a == b {
             return true;
         }
-        let Some(la) = self.lemmas(&a) else {
-            return true;
-        };
-        self.lemmas(&b)
-            .is_some_and(|lb| la.iter().any(|id| lb.contains(id)))
+        !self.0.contains_key(&a)
     }
 }
 
 /// Сердцевина слова для сравнения: строчные буквы и цифры без знаков.
-fn core(word: &str) -> String {
+pub(crate) fn core(word: &str) -> String {
     word.chars()
         .filter(|c| c.is_alphanumeric() || *c == '_')
         .flat_map(char::to_lowercase)
@@ -81,7 +76,7 @@ fn lev(a: &[char], b: &[char]) -> usize {
     prev[b.len()]
 }
 
-fn lev_str(a: &str, b: &str) -> usize {
+pub(crate) fn lev_str(a: &str, b: &str) -> usize {
     lev(
         &a.chars().collect::<Vec<_>>(),
         &b.chars().collect::<Vec<_>>(),
@@ -178,7 +173,7 @@ const NUMBER_WORDS: [&str; 14] = [
 ];
 
 /// Кириллическая запись названия заменена им же латиницей.
-fn translit_ok(raw: &[&str], out: &[&str]) -> bool {
+pub(crate) fn translit_ok(raw: &[&str], out: &[&str]) -> bool {
     let cx: Vec<String> = raw.iter().map(|w| core(w)).collect();
     let cy: Vec<String> = out.iter().map(|w| core(w)).collect();
     let cyr = |w: &String| {
@@ -236,7 +231,7 @@ fn has_loop(s: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
-enum Op {
+pub(crate) enum Op {
     Equal(usize, usize, usize, usize),
     Replace(usize, usize, usize, usize),
     Delete(usize, usize),
@@ -244,7 +239,7 @@ enum Op {
 }
 
 /// Выравнивание двух последовательностей слов по наибольшей общей подпоследовательности.
-fn opcodes(a: &[String], b: &[String]) -> Vec<Op> {
+pub(crate) fn opcodes(a: &[String], b: &[String]) -> Vec<Op> {
     let (n, m) = (a.len(), b.len());
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -336,20 +331,24 @@ pub fn merge(raw: &str, out: &str, lex: Option<&Lexicon>) -> String {
         match op {
             Op::Equal(a1, a2, b1, b2) => {
                 for (x, y) in a[a1..a2].iter().zip(&b[b1..b2]) {
-                    take(y, Some(x), &mut reverted, &mut words);
+                    take(&with_quotes_of(x, y), Some(x), &mut reverted, &mut words);
                 }
             }
             Op::Replace(a1, a2, b1, b2)
                 if a2 - a1 <= 4 && b2 - b1 <= 4 && translit_ok(&a[a1..a2], &b[b1..b2]) =>
             {
+                let first = words.len();
                 for y in &b[b1..b2] {
-                    take(y, None, &mut reverted, &mut words);
+                    take(&y.replace(QUOTES, ""), None, &mut reverted, &mut words);
                 }
+                words[first].insert_str(0, opening_quotes(a[a1]));
+                let last = words.last_mut().expect("замена не пуста");
+                *last = with_closing_quote(a[a2 - 1], last);
             }
             Op::Replace(a1, a2, b1, b2) if a2 - a1 == b2 - b1 => {
                 for (x, y) in a[a1..a2].iter().zip(&b[b1..b2]) {
                     if similar(x, y) && lex.is_none_or(|l| l.allows(x, y)) {
-                        take(y, Some(x), &mut reverted, &mut words);
+                        take(&with_quotes_of(x, y), Some(x), &mut reverted, &mut words);
                     } else {
                         words.push((*x).to_owned());
                         reverted = true;
@@ -402,6 +401,38 @@ pub fn merge(raw: &str, out: &str, lex: Option<&Lexicon>) -> String {
         }
     }
     s
+}
+
+const QUOTES: [char; 6] = ['"', '«', '»', '“', '”', '„'];
+const MARKS: [char; 7] = ['.', ',', '?', '!', ';', ':', '…'];
+
+/// Слово модели с кавычками исходного: добавлять и убирать их она не вправе.
+fn with_quotes_of(raw: &str, word: &str) -> String {
+    let word = word.replace(QUOTES, "");
+    format!("{}{}", opening_quotes(raw), with_closing_quote(raw, &word))
+}
+
+fn opening_quotes(raw: &str) -> &str {
+    &raw[..raw.len() - raw.trim_start_matches(QUOTES).len()]
+}
+
+/// Закрывающая кавычка исходного слова на своём месте относительно знака.
+fn with_closing_quote(raw: &str, word: &str) -> String {
+    let core_end = raw.trim_end_matches(|c| QUOTES.contains(&c) || MARKS.contains(&c));
+    let tail = &raw[core_end.len()..];
+    let Some(at) = tail.find(QUOTES) else {
+        return word.to_owned();
+    };
+    let quote: String = tail.chars().filter(|c| QUOTES.contains(c)).collect();
+    if core_end.is_empty() {
+        // Слово из одних кавычек целиком вернула `opening_quotes`.
+        return word.to_owned();
+    }
+    if at > 0 {
+        return format!("{word}{quote}");
+    }
+    let body = word.trim_end_matches(MARKS);
+    format!("{body}{quote}{}", &word[body.len()..])
 }
 
 /// Слово модели, но с регистром первой буквы как в исходном слове.
@@ -464,9 +495,9 @@ mod tests {
         );
         assert_eq!(
             m("Поможет уменьшение.", "Поможет уменьшению."),
-            "Поможет уменьшению."
+            "Поможет уменьшение."
         );
-        assert_eq!(m("Мы стали.", "Мы стал."), "Мы стал.");
+        assert_eq!(m("Мы стали.", "Мы стал."), "Мы стали.");
         // незнакомое слово — вероятная ошибка распознавания, его чинить можно
         assert_eq!(
             m("Подключин в режиме.", "Подключен в режиме."),
@@ -558,6 +589,23 @@ mod tests {
         assert_eq!(
             merge("Буквы е-ё как контроль.", "Буквы е-ё как «контроль»."),
             "Буквы е-ё как контроль."
+        );
+    }
+
+    /// Кавычки у названия кнопки модель выбрасывала вместе с «ёлочками».
+    #[test]
+    fn keeps_quotes_that_were_dictated() {
+        assert_eq!(
+            merge(
+                "есть кнопка \"Получить информацию об очках\".",
+                "Есть кнопка «Получить информацию об очках»."
+            ),
+            "Есть кнопка \"Получить информацию об очках\"."
+        );
+        assert_eq!(merge("вот \" знак", "Вот \" знак"), "Вот \" знак");
+        assert_eq!(
+            merge("нажать \"Выйти\" и всё", "Нажать Выйти, и всё"),
+            "Нажать \"Выйти\", и всё"
         );
     }
 

@@ -158,13 +158,18 @@ fn press_cmd_v() -> Result<()> {
     press_cmd(KEYCODE_V)
 }
 
-/// Вставляет текст под курсором. Возвращает прежнее содержимое буфера.
-pub fn insert(text: &str, restore_clipboard: bool) -> Result<Option<String>> {
+/// Вставляет текст под курсором. Возвращает прежнее содержимое буфера и удалось
+/// ли вставить: если впереди уже не `target`, текст остаётся в буфере.
+pub fn insert(
+    text: &str,
+    restore_clipboard: bool,
+    target: Option<&crate::focus::Target>,
+) -> Result<(Option<String>, bool)> {
     let _lock = PASTEBOARD.lock().unwrap();
     let snapshot = restore_clipboard.then(Snapshot::capture).transpose()?;
     let previous = read_clipboard();
-    paste_unlocked(text, snapshot, None)?;
-    Ok(previous)
+    let pasted = paste_unlocked(text, snapshot, target)?;
+    Ok((previous, pasted))
 }
 
 /// При смене приложения результат остаётся в буфере; чужое окно не меняем.

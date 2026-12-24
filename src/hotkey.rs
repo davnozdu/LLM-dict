@@ -14,10 +14,11 @@ use core_graphics::event::{
     CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
     CallbackResult, EventField,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotKeyEvent {
@@ -119,6 +120,12 @@ impl HotKeyState {
 
     pub fn set_swallow(&self, v: bool) {
         self.swallow.store(v, Ordering::Relaxed);
+    }
+
+    /// Ждать отпускания нужно только того, что зажато на самом деле: залипшая
+    /// у нас клавиша стоила бы полутора секунд на каждой вставке.
+    pub fn anything_held(&self) -> bool {
+        self.held_now.lock().unwrap().iter().any(|&k| is_pressed(k))
     }
 
     /// Что зажато сейчас, сколько событий тап видел всего и сколько из них —
@@ -447,13 +454,48 @@ pub fn classify(kind: RawKind, code: u16, flags: u64) -> KeyUpdate {
 #[derive(Default)]
 pub struct HeldKeys {
     modifiers: Vec<u16>,
-    regular: BTreeSet<u16>,
+    /// Обычные клавиши и время последнего нажатия, включая автоповтор.
+    regular: BTreeMap<u16, Instant>,
+}
+
+/// Дольше самой длинной паузы перед автоповтором. Раньше этого срока системе
+/// не верим: проглоченное нами нажатие она могла и не учесть.
+const STUCK_AFTER: Duration = Duration::from_secs(2);
+
+/// Зажата ли клавиша по мнению самой системы.
+fn is_pressed(code: u16) -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+    }
+    // 0 — вся сессия вместе с синтетическими нажатиями, 1 — само железо.
+    // SAFETY: функция без указателей, вызывать можно из любого потока.
+    unsafe { CGEventSourceKeyState(0, code) || CGEventSourceKeyState(1, code) }
 }
 
 impl HeldKeys {
     pub fn clear(&mut self) {
         self.modifiers.clear();
         self.regular.clear();
+    }
+
+    /// Забывает клавиши, отпускание которых до нас не дошло.
+    ///
+    /// Такое бывает, когда поле пароля включает защищённый ввод между
+    /// нажатием и отпусканием. Действиям нужно точное совпадение набора, и
+    /// одна залипшая клавиша выключала их все до перезапуска, а диктовка при
+    /// этом работала — выглядело так, будто сочетание забрала другая программа.
+    fn forget_stuck(&mut self, now: Instant, pressed: impl Fn(u16) -> bool) -> Vec<u16> {
+        let stuck: Vec<u16> = self
+            .regular
+            .iter()
+            .filter(|(&code, &at)| now.duration_since(at) > STUCK_AFTER && !pressed(code))
+            .map(|(&code, _)| code)
+            .collect();
+        for code in &stuck {
+            self.regular.remove(code);
+        }
+        stuck
     }
 
     fn sync_non_fn_modifiers(&mut self, mut mods: Vec<u16>) {
@@ -474,7 +516,7 @@ impl HeldKeys {
             }
             KeyUpdate::Down(code, mods) => {
                 self.sync_non_fn_modifiers(mods);
-                self.regular.insert(code);
+                self.regular.insert(code, Instant::now());
                 true
             }
             KeyUpdate::Up(code, mods) => {
@@ -486,7 +528,7 @@ impl HeldKeys {
         };
 
         let mut all: Vec<u16> = self.modifiers.clone();
-        all.extend(self.regular.iter().copied());
+        all.extend(self.regular.keys().copied());
         all.sort_unstable();
         Some((all, is_down))
     }
@@ -592,7 +634,20 @@ pub fn spawn(
                 }
 
                 let update = classify(kind, code, flags);
-                let Some((held, is_down)) = pressed.lock().unwrap().apply(update) else {
+                let applied = {
+                    let mut pressed = pressed.lock().unwrap();
+                    let stuck = pressed.forget_stuck(Instant::now(), is_pressed);
+                    if !stuck.is_empty() {
+                        // Без кода клавиши: журнал не хранит, что печатали.
+                        log::warn!("забыто залипших клавиш: {}", stuck.len());
+                        let mut swallowed = swallowed_keys.lock().unwrap();
+                        stuck.iter().for_each(|code| {
+                            swallowed.remove(code);
+                        });
+                    }
+                    pressed.apply(update)
+                };
+                let Some((held, is_down)) = applied else {
                     if capturing {
                         log::debug!("  ↑ событие отброшено разбором");
                     }
@@ -790,6 +845,31 @@ mod tests {
             .iter()
             .map(|(id, keys)| (id.to_string(), Binding::new(keys.to_vec())))
             .collect()
+    }
+
+    /// 24.12.2026: отпускание клавиши потерялось, и список буфера не открывался
+    /// два часа, хотя диктовка работала.
+    #[test]
+    fn stuck_key_does_not_disable_actions() {
+        use std::time::{Duration, Instant};
+        const H: u16 = 4;
+        const LOST: u16 = 38;
+        let list = actions(&[("список", &[R_OPT, R_CMD, H])]);
+        let dict = Binding::new(vec![R_CMD]);
+        let mods = flags(&[R_OPT, R_CMD]);
+        let mut keys = HeldKeys::default();
+        keys.apply(classify(RawKind::KeyDown, LOST, 0));
+
+        // сразу после нажатия клавишу не трогаем
+        assert!(keys.forget_stuck(Instant::now(), |_| false).is_empty());
+        let later = Instant::now() + Duration::from_secs(3);
+        // действительно зажатую — тоже
+        assert!(keys.forget_stuck(later, |_| true).is_empty());
+        assert_eq!(keys.forget_stuck(later, |_| false), [LOST]);
+
+        let (held, down) = keys.apply(classify(RawKind::KeyDown, H, mods)).unwrap();
+        let events = Matcher::default().decide(&held, down, &dict, &list, false, true);
+        assert!(events.contains(&HotKeyEvent::Action("список".into())));
     }
 
     #[test]

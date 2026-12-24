@@ -36,5 +36,7 @@ cp "$ROOT/build/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 mkdir -p "$APP/Contents/Resources/Licenses/Fast-DPDFNet"
 cp "$ROOT/assets/denoise/LICENSE" "$ROOT/assets/denoise/NOTICE.md" \
     "$APP/Contents/Resources/Licenses/Fast-DPDFNet/"
+mkdir -p "$APP/Contents/Resources/Licenses/WeSpeaker"
+cp "$ROOT/assets/speaker/NOTICE.md" "$APP/Contents/Resources/Licenses/WeSpeaker/"
 
 echo "собрано: $APP"

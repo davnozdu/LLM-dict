@@ -996,6 +996,30 @@ static int decode(gigaam *g, const float *enc, int L, int max_tokens, int *ids, 
     return count < cap ? count : cap;
 }
 
+int gigaam_vocab_size(const gigaam *g) { return g->vocab; }
+
+int gigaam_project(gigaam *g, const float *enc, int frames, float *out) {
+    qbuf_t q;
+    memset(&q, 0, sizeof q);
+    int rc = linear(g, &q, enc, 768, frames, &g->j_enc, out, HID, 0) ? -1 : 0;
+    qbuf_free(&q);
+    return rc;
+}
+
+void gigaam_predict(const gigaam *g, int token, float *h, float *c, float *pred) {
+    float tmp[HID];
+    int8_t xq[1056];
+    lstm_step(g, token, h, c);
+    linear1(&g->j_pred, h, xq, pred, 0, tmp);
+}
+
+void gigaam_joint(const gigaam *g, const float *frame, const float *pred, float *logits) {
+    float z[HID], tmp[HID];
+    int8_t xq[1056];
+    for (int j = 0; j < HID; j++) z[j] = frame[j] + pred[j];
+    linear1(&g->j_out, z, xq, logits, 1, tmp);
+}
+
 /* ============================== открытие ============================== */
 
 gigaam *gigaam_open(const char *path, int threads, char *err, size_t err_len) {

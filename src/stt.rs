@@ -31,6 +31,8 @@ pub struct LocalEngines {
     /// Когда моделью пользовались в последний раз — по этому отсчитывается
     /// простой перед выгрузкой.
     last_used: Option<std::time::Instant>,
+    /// Модель отпечатка голоса.
+    speaker: Option<crate::voice::Speaker>,
 }
 
 impl LocalEngines {
@@ -82,7 +84,9 @@ impl LocalEngines {
     ///
     /// Исключение — tinyasr: у него язык это параметр декодирования, а не
     /// свойство модели, и перебор трёх языков стоит втрое дороже.
-    fn run(&mut self, samples: &[f32], language: &str) -> Result<String> {
+    ///
+    /// `terms` — слова личного словаря, их принимает только GigaAM.
+    fn run(&mut self, samples: &[f32], language: &str, terms: &[String]) -> Result<String> {
         match self.loaded.as_mut() {
             Some((_, _, Loaded::Parakeet(model))) => {
                 use parakeet_rs::Transcriber;
@@ -91,16 +95,45 @@ impl LocalEngines {
                     .map_err(|e| anyhow::anyhow!("Parakeet: распознавание не удалось: {e}"))?;
                 Ok(result.text.trim().to_string())
             }
-            Some((_, _, Loaded::GigaAm(model))) => model.transcribe(samples),
+            Some((_, _, Loaded::GigaAm(model))) => model.transcribe(samples, terms),
             Some((_, _, Loaded::TinyAsr(model))) => model.transcribe(samples, language),
             None => bail!("локальная модель не загружена"),
         }
     }
 
+    /// Всё, что делается с распознанным текстом на этой машине: правка
+    /// и личный словарь. Словарь последний — его слово решающее.
+    pub fn polish(&mut self, cfg: &SttConfig, engine: Engine, text: &str) -> String {
+        let text = self.format_dictation(cfg, engine, text);
+        crate::dictionary::Dictionary::parse(&cfg.dictionary).apply(&text)
+    }
+
+    /// Убирает из записи чужую речь. Любая ошибка — запись остаётся как есть:
+    /// фильтр не вправе лишить пользователя диктовки.
+    pub fn filter_voice(
+        &mut self,
+        samples: &[f32],
+        profile: &[f32],
+        threshold: f32,
+    ) -> crate::voice::Verdict {
+        let result = (|| {
+            if self.speaker.is_none() {
+                self.speaker = Some(crate::voice::Speaker::load()?);
+            }
+            let speaker = self.speaker.as_mut().expect("модель загружена выше");
+            speaker.filter(samples, profile, threshold)
+        })();
+        self.last_used = Some(std::time::Instant::now());
+        result.unwrap_or_else(|e| {
+            log::warn!("фильтр голоса: {e:#}");
+            crate::voice::Verdict::Keep(samples.to_vec())
+        })
+    }
+
     pub fn format_dictation(&mut self, cfg: &SttConfig, engine: Engine, text: &str) -> String {
         if let Some((Engine::GigaAm, _, Loaded::GigaAm(model))) = self.loaded.as_mut() {
             if engine == Engine::GigaAm && cfg.gigaam_formatting {
-                return model.format(text);
+                return model.format(text, cfg.edit_margin);
             }
             model.drop_formatter();
         }
@@ -129,6 +162,7 @@ impl LocalEngines {
         if self.loaded.take().is_some() {
             log::info!("модель распознавания выгружена из памяти");
         }
+        self.speaker = None;
         self.last_used = None;
     }
 
@@ -199,7 +233,8 @@ pub fn transcribe(
         Engine::Parakeet | Engine::GigaAm | Engine::TinyAsr => {
             let model_id = model_id_for(&cfg.stt, engine).to_string();
             local.ensure(engine, &model_id)?;
-            let out = local.run(samples, &cfg.stt.language);
+            let terms = crate::dictionary::Dictionary::parse(&cfg.stt.dictionary).terms;
+            let out = local.run(samples, &cfg.stt.language, &terms);
             // Отметка ставится и при отказе: модель всё равно в памяти, и
             // отсчёт простоя должен идти от последнего обращения.
             local.last_used = Some(std::time::Instant::now());
@@ -212,6 +247,7 @@ pub fn transcribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quality::{normalize, wer};
 
     /// Модель весит сотни мегабайт, и оставить в памяти прежнюю при смене
     /// выбора значило бы держать две сразу — или, что хуже, распознавать
@@ -412,34 +448,6 @@ mod tests {
         }
     }
 
-    /// Слова в нижнем регистре без знаков препинания: иначе разница между
-    /// движками тонет в запятых.
-    fn normalize(text: &str) -> Vec<String> {
-        text.to_lowercase()
-            .replace('ё', "е")
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-            .collect::<String>()
-            .split_whitespace()
-            .map(str::to_string)
-            .collect()
-    }
-
-    /// Правки, вставки и удаления слов; возвращает (ошибок, слов в эталоне).
-    fn wer(reference: &[String], hypothesis: &[String]) -> (usize, usize) {
-        let mut prev: Vec<usize> = (0..=hypothesis.len()).collect();
-        let mut cur = vec![0usize; hypothesis.len() + 1];
-        for i in 1..=reference.len() {
-            cur[0] = i;
-            for j in 1..=hypothesis.len() {
-                let cost = usize::from(reference[i - 1] != hypothesis[j - 1]);
-                cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-            }
-            std::mem::swap(&mut prev, &mut cur);
-        }
-        (prev[hypothesis.len()], reference.len())
-    }
-
     /// Стенд для сравнения движков: качество, скорость и память на одном и
     /// том же наборе записей.
     ///
@@ -501,7 +509,7 @@ mod tests {
         // обращения, и в медиану он попадать не должен.
         let started = std::time::Instant::now();
         local
-            .run(&cases[0].1, lang)
+            .run(&cases[0].1, lang, &[])
             .expect("распознавание не удалось");
         let first = started.elapsed().as_secs_f32();
 
@@ -512,7 +520,9 @@ mod tests {
             texts.clear();
             for (_, samples, _) in &cases {
                 let started = std::time::Instant::now();
-                let text = local.run(samples, lang).expect("распознавание не удалось");
+                let text = local
+                    .run(samples, lang, &[])
+                    .expect("распознавание не удалось");
                 decode += started.elapsed().as_secs_f32();
                 texts.push(text);
             }

@@ -193,6 +193,44 @@ pub struct App {
     /// Ключи поставщиков в полях ввода.
     provider_keys: HashMap<Provider, String>,
     voice_enrollment: Option<Receiver<Result<Vec<f32>, String>>>,
+    learning: Option<Receiver<Learned>>,
+    /// Исправляемая запись истории: метка и текст в поле ввода.
+    correcting: Option<(chrono::DateTime<chrono::Local>, String)>,
+    /// Замены, которые можно запомнить по последнему исправлению.
+    suggested: Vec<(String, String)>,
+}
+
+/// Чему научились исправления, см. `crate::learning`.
+struct Learned {
+    replacements: Vec<(String, String)>,
+    /// Новый запас правки и число текстов, на которых он подобран.
+    margin: Option<(f32, usize)>,
+}
+
+/// Разбирает исправления из всей истории. Работает в фоновом потоке.
+fn learn(stt: &crate::config::SttConfig) -> anyhow::Result<Learned> {
+    use crate::learning;
+    let entries = history::load(usize::MAX);
+    let mut learned = Learned {
+        replacements: Vec::new(),
+        margin: None,
+    };
+    // Без словаря обычное слово не отличить от ошибки, и сами ничего не учим.
+    let spec = &crate::models::GIGAAM_FORMATTER;
+    if !spec.is_installed() {
+        return Ok(learned);
+    }
+    let lexicon = crate::gigaam_format::lexicon(&spec.dir())?;
+    learned.replacements = learning::replacements(&entries, |w| lexicon.contains(w));
+    let texts = learning::texts(&entries);
+    if stt.gigaam_formatting && texts.len() >= learning::MIN_TEXTS.max(stt.edit_margin_texts + 10) {
+        // Последних хватает, а подбор на тысячах текстов занял бы минуты.
+        let recent = &texts[..texts.len().min(150)];
+        let margin =
+            crate::gigaam_format::Formatter::load(&spec.dir())?.tune(recent, stt.edit_margin)?;
+        learned.margin = Some((margin, texts.len()));
+    }
+    Ok(learned)
 }
 
 /// Для какой настройки прямо сейчас набирается сочетание клавиш.
@@ -322,6 +360,9 @@ impl App {
             model_fetch: None,
             provider_keys: HashMap::new(),
             voice_enrollment: None,
+            learning: None,
+            correcting: None,
+            suggested: Vec::new(),
         }
     }
 
@@ -433,6 +474,54 @@ impl App {
         }
     }
 
+    /// Учится в фоне, когда появились новые исправления, и применяет выученное.
+    fn poll_learning(&mut self) {
+        if let Some(rx) = &self.learning {
+            match rx.try_recv() {
+                Ok(learned) => {
+                    self.learning = None;
+                    self.apply_learned(learned);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.learning = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
+        if !self.cfg.stt.learn || !self.shared.corrected.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let stt = self.cfg.stt.clone();
+        let shared = self.shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.learning = Some(rx);
+        std::thread::spawn(move || {
+            match learn(&stt) {
+                Ok(learned) => drop(tx.send(learned)),
+                Err(e) => log::warn!("обучение на исправлениях: {e:#}"),
+            }
+            shared.wake_ui();
+        });
+    }
+
+    fn apply_learned(&mut self, learned: Learned) {
+        let mut added = Vec::new();
+        for (heard, meant) in learned.replacements {
+            let line = format!("{heard} = {meant}");
+            if !self.cfg.stt.learned.contains(&line) {
+                crate::dictionary::add(&mut self.cfg.stt.dictionary, &heard, &meant);
+                added.push(line.clone());
+                self.cfg.stt.learned.push(line);
+            }
+        }
+        if let Some((margin, texts)) = learned.margin {
+            self.cfg.stt.edit_margin = margin;
+            self.cfg.stt.edit_margin_texts = texts;
+        }
+        if !added.is_empty() {
+            self.toast(format!("Запомнил замену: {}", added.join("; ")));
+        }
+    }
+
     fn start_voice_enrollment(&mut self) {
         if self.voice_enrollment.is_some() || self.shared.stage() != Stage::Idle {
             return;
@@ -446,15 +535,16 @@ impl App {
             let result = (|| -> Result<Vec<f32>, String> {
                 let rec = crate::audio::start(shared.level.clone(), denoise)
                     .map_err(|e| e.to_string())?;
-                std::thread::sleep(Duration::from_secs(5));
-                let samples = rec.finish();
-                crate::voice::profile_from_samples(&samples)
-                    .ok_or_else(|| "в записи слишком мало разборчивой речи".to_string())
+                std::thread::sleep(Duration::from_secs(10));
+                let samples = rec.finish().samples;
+                crate::voice::Speaker::load()
+                    .and_then(|mut speaker| speaker.enroll(&samples))
+                    .map_err(|e| format!("{e:#}"))
             })();
             let _ = tx.send(result);
             shared.wake_ui();
         });
-        self.toast("Говорите 5 секунд прямо в микрофон…");
+        self.toast("Говорите 10 секунд прямо в микрофон, как при диктовке…");
     }
 
     /// Иконка в панели: цвет кружка = стадия работы.
@@ -799,6 +889,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_config();
         self.poll_voice_enrollment();
+        self.poll_learning();
         if self.key_migration.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -852,8 +943,10 @@ impl eframe::App for App {
             .shared
             .clipboard_requested
             .swap(false, std::sync::atomic::Ordering::Relaxed)
-            && !self.picker
             && self.key_migration.is_none()
+            // Список мог остаться «открытым», если его окно скрыли мимо нас:
+            // тогда проходов интерфейса нет и закрыть его некому.
+            && (!self.picker || macos::frontmost_app_pid() != Some(std::process::id() as i32))
         {
             self.open_picker(ctx);
         }
@@ -1714,12 +1807,12 @@ impl App {
                 && self.cfg.stt.noise_suppression {
                 crate::denoise::warmup();
             }
-            ui.weak("Очищает звук локально во время записи. При перегрузке используется исходная запись. \
-                     Точность зависит от шума и выбранной модели распознавания.");
+            ui.weak("Очищает звук локально во время записи. С GigaAM обычно лучше выключить: в замерах \
+                     с шумом и чужими голосами очистка добавляла ошибок, а не убирала.");
 
             ui.add_space(8.0);
             ui.label(egui::RichText::new("Распознавание именно вашего голоса").strong());
-            ui.weak("Запишите образец в тихом месте. Во время диктовки приложение будет отбрасывать непохожие фрагменты речи — например, голос из видео. Образец хранится только на этом компьютере.");
+            ui.weak("Запишите образец в тихом месте. Во время диктовки приложение вырежет целые фразы, сказанные чужим голосом, — например, из видео. Короткие реплики не проверяются, а если своей речи не нашлось совсем, текст сохранится в истории без вставки. Образец хранится только на этом компьютере.");
             ui.horizontal(|ui| {
                 let recording = self.voice_enrollment.is_some();
                 if ui.add_enabled(!recording && self.shared.stage() == Stage::Idle,
@@ -1731,13 +1824,67 @@ impl App {
                     self.cfg.stt.voice_filter_enabled = false;
                 }
             });
+            if self
+                .cfg
+                .stt
+                .voice_profile
+                .as_ref()
+                .is_some_and(|p| p.len() != crate::voice::PROFILE_LEN)
+            {
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 130, 40),
+                    "Образец от прежней версии не подходит, фильтр не работает. Запишите его заново.",
+                );
+            }
             if self.cfg.stt.voice_profile.is_some() {
                 ui.checkbox(&mut self.cfg.stt.voice_filter_enabled, "Фильтровать чужую речь");
                 labeled(ui, "Чувствительность", |ui| {
-                    ui.add(egui::Slider::new(&mut self.cfg.stt.voice_threshold, 0.70..=0.99));
+                    ui.add(egui::Slider::new(&mut self.cfg.stt.speaker_threshold, 0.10..=0.60));
                 });
-                ui.weak("Выше — строже фильтр, но возрастает риск потерять тихую речь.");
+                ui.weak("Выше — строже фильтр, но возрастает риск принять за чужой свой голос.");
             }
+
+            // --- личный словарь и обучение ---
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new("Личный словарь").strong());
+            ui.weak("По строке на запись: термин («Kubernetes») или замена («комит, камит = коммит»). \
+                     GigaAM на своём движке учитывает термины уже при распознавании.");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.cfg.stt.dictionary)
+                    .desired_width(420.0)
+                    .desired_rows(4)
+                    .hint_text("комит = коммит"),
+            );
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.cfg.stt.learn, "Учиться на моих исправлениях");
+            ui.weak("Повторные исправления из истории сами попадают в словарь, а строгость правки \
+                     подбирается по проверенным текстам. Всё происходит на этом компьютере.");
+            if self.cfg.stt.learn {
+                ui.checkbox(
+                    &mut self.cfg.stt.learn_from_field,
+                    "Замечать правки прямо в поле, куда вставлен текст",
+                );
+                ui.weak("Полторы минуты после вставки приложение читает это поле и запоминает только \
+                         исправленную диктовку. Поля паролей не читаются. Работает не во всех программах.");
+            }
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.cfg.stt.save_samples,
+                "Сохранять записи диктовок для проверки качества",
+            );
+            ui.horizontal(|ui| {
+                let (all, confirmed) = crate::samples::count(&crate::samples::dir());
+                ui.weak(format!(
+                    "Записей {all}, проверено {confirmed}. Хранится до 300, только на этом \
+                     компьютере. Замер: llm-dict --quality"
+                ));
+                if ui.button("Удалить записи").clicked() {
+                    match crate::samples::clear(&crate::samples::dir()) {
+                        Ok(()) => self.toast("Записи диктовок удалены"),
+                        Err(e) => self.toast(format!("Не удалить записи: {e}")),
+                    }
+                }
+            });
 
             // --- локальная обработка текста ---
             ui.add_space(12.0);
@@ -1893,8 +2040,12 @@ impl App {
                     }
                 }
             }
-            labeled(ui, "Хранить записей", |ui| {
+            labeled(ui, "Показывать диктовок", |ui| {
                 ui.add(egui::DragValue::new(&mut self.cfg.general.history_limit).range(10..=5000));
+            });
+            labeled(ui, "Хранить диктовки, дней", |ui| {
+                ui.add(egui::DragValue::new(&mut self.cfg.general.history_days).range(0..=3650));
+                ui.weak("ноль — не выбрасывать; срок применяется при запуске");
             });
 
             ui.add_space(8.0);
@@ -2384,7 +2535,7 @@ impl App {
                     while Instant::now() < deadline {
                         if macos::frontmost_app_pid() == Some(pid) {
                             std::thread::sleep(Duration::from_millis(40));
-                            insert::insert(&text, false)?;
+                            insert::insert(&text, false, None)?;
                             return Ok(true);
                         }
                         macos::activate_app(pid);
@@ -2396,7 +2547,10 @@ impl App {
             })();
             match result {
                 Ok(true) => {}
-                Ok(false) => shared.notify("Цель вставки не подтверждена, текст в буфере"),
+                Ok(false) => {
+                    log::warn!("вставка из списка: прежнее окно не вернулось вперёд");
+                    shared.notify("Цель вставки не подтверждена, текст в буфере");
+                }
                 Err(e) => shared.notify(format!("Не вставить из истории: {e}")),
             }
         });
@@ -3145,7 +3299,28 @@ impl App {
             return;
         }
 
+        let mut forget = false;
+        let mut remember = None;
+        for (i, (heard, meant)) in self.suggested.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(format!("Всегда заменять «{heard}» на «{meant}»?"));
+                if ui.small_button("Запомнить").clicked() {
+                    remember = Some(i);
+                }
+                forget |= ui.small_button("Нет").clicked();
+            });
+        }
+        if let Some(i) = remember {
+            let (heard, meant) = self.suggested.remove(i);
+            crate::dictionary::add(&mut self.cfg.stt.dictionary, &heard, &meant);
+            self.toast("Добавлено в личный словарь");
+        } else if forget {
+            self.suggested.clear();
+        }
+
         let mut copy: Option<String> = None;
+        let mut correct: Option<(chrono::DateTime<chrono::Local>, String, String)> = None;
+        let mut correcting = self.correcting.take();
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (i, e) in filtered.iter().enumerate() {
                 ui.push_id(i, |ui| {
@@ -3182,13 +3357,54 @@ impl App {
                             {
                                 copy = Some(e.raw_text.clone());
                             }
+                            if e.raw_text.is_empty() {
+                                return; // действие над текстом, а не диктовка
+                            }
+                            if e.corrected.is_some() {
+                                ui.weak("проверено");
+                            } else if ui
+                                .small_button("Верно")
+                                .on_hover_text("Текст распознан точно — годится для обучения")
+                                .clicked()
+                            {
+                                correct = Some((e.at, e.final_text.clone(), e.final_text.clone()));
+                            }
+                            if ui.small_button("Исправить").clicked() {
+                                correcting =
+                                    Some((e.at, e.truth().unwrap_or(&e.final_text).to_owned()));
+                            }
                         });
+                        let mut close = false;
+                        if let Some((_, text)) = correcting.as_mut().filter(|(at, _)| *at == e.at) {
+                            ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY));
+                            ui.horizontal(|ui| {
+                                if ui.button("Сохранить").clicked() && !text.trim().is_empty()
+                                {
+                                    let fixed = text.trim().to_owned();
+                                    correct = Some((e.at, e.final_text.clone(), fixed));
+                                    close = true;
+                                }
+                                close |= ui.button("Отмена").clicked();
+                            });
+                        } else if let Some(truth) = e.truth().filter(|t| *t != e.final_text) {
+                            ui.weak(format!("Исправлено: {truth}"));
+                        }
+                        if close {
+                            correcting = None;
+                        }
                     }
                     ui.separator();
                 });
             }
         });
 
+        self.correcting = correcting;
+        if let Some((at, was, now)) = correct {
+            match self.shared.correct_history(at, &now) {
+                Ok(()) => self.suggested = crate::dictionary::suggest(&was, &now),
+                Err(e) => self.toast(format!("Не сохранить исправление: {e}")),
+            }
+        }
         if let Some(text) = copy {
             let _ = insert::write_clipboard(&text);
             self.toast("Скопировано");

@@ -399,7 +399,7 @@ impl GigaAm {
         self.formatter = None;
     }
 
-    pub fn format(&mut self, text: &str) -> String {
+    pub fn format(&mut self, text: &str, margin: f32) -> String {
         use crate::gigaam_format::{self, Formatter};
         if !text.chars().any(gigaam_format::is_russian_letter) {
             return text.to_owned();
@@ -410,7 +410,7 @@ impl GigaAm {
                 if self.formatter.is_none() {
                     self.formatter = Some(Formatter::load(&spec.dir())?);
                 }
-                self.formatter.as_mut().unwrap().format(text)
+                self.formatter.as_mut().unwrap().format(text, margin)
             })();
             match result {
                 Ok(formatted) => return formatted,
@@ -422,22 +422,32 @@ impl GigaAm {
         gigaam_format::capitalize_sentences(text)
     }
 
-    /// Распознаёт запись 16 кГц, моно.
-    pub fn transcribe(&mut self, samples: &[f32]) -> Result<String> {
+    /// Распознаёт запись 16 кГц, моно. `terms` — слова личного словаря, они
+    /// подсказываются только своему движку.
+    pub fn transcribe(&mut self, samples: &[f32], terms: &[String]) -> Result<String> {
         if samples.len() < MIN_SAMPLES {
             bail!("запись слишком короткая для распознавания");
         }
 
         if let AcousticModel::Native(native) = &mut self.model {
-            let ids = native.transcribe(samples, self.max_tokens)?;
-            if let Some(&bad) = ids.iter().find(|&&id| id >= self.vocab.tokens.len()) {
-                bail!("свой движок GigaAM вернул токен {bad} вне словаря");
+            let encoded = native.encode(samples)?;
+            let vocab = &self.vocab.tokens;
+            if crate::beam::Transducer::blank(&encoded) >= vocab.len() {
+                bail!("файл весов GigaAM не соответствует словарю");
             }
-            let tokens: Vec<&str> = ids
-                .iter()
-                .map(|&id| self.vocab.tokens[id].as_str())
-                .collect();
-            return Ok(assemble(&tokens));
+            let text = |ids: Vec<usize>| {
+                let tokens: Vec<&str> = ids.iter().map(|&id| vocab[id].as_str()).collect();
+                assemble(&tokens)
+            };
+            let hot = crate::beam::Hotwords::new(terms.iter().map(String::as_str), vocab);
+            let hinted = if hot.is_empty() {
+                None
+            } else {
+                crate::beam::search(&encoded, &hot, self.max_tokens)
+            };
+            return Ok(text(hinted.unwrap_or_else(|| {
+                crate::beam::greedy(&encoded, self.max_tokens)
+            })));
         }
         let preprocessor = self
             .preprocessor
@@ -603,7 +613,7 @@ mod tests {
         for сэмплов in [MIN_SAMPLES, 480, 1600, 8000] {
             let тишина = vec![0.0f32; сэмплов];
             let text = model
-                .transcribe(&тишина)
+                .transcribe(&тишина, &[])
                 .unwrap_or_else(|e| panic!("{сэмплов} сэмплов: {e}"));
             println!("{сэмплов} сэмплов → «{text}»");
         }
@@ -630,12 +640,85 @@ mod tests {
         let mut model = GigaAm::load(&dir).expect("не загрузить модель");
         let started = std::time::Instant::now();
         let text = model
-            .transcribe(&samples)
+            .transcribe(&samples, &[])
             .expect("распознавание не удалось");
 
         println!("{model_id}: {:?}; распознано: {text}", started.elapsed());
         // Второй вызов должен начать с чистого состояния LSTM.
-        assert_eq!(model.transcribe(&samples).unwrap(), text);
+        assert_eq!(model.transcribe(&samples, &[]).unwrap(), text);
         assert_eq!(text, expected);
+    }
+
+    /// Замер подсказок словаря на своём движке. LLM_DICT_BENCH_DIR — папка с
+    /// парами .wav и .txt. Подсказываются слова, в которых жадный разбор ошибся
+    /// (по одному на запись), и посторонние термины, которых в речи нет.
+    #[test]
+    #[ignore = "замер: нужны модель на своём движке и LLM_DICT_BENCH_DIR"]
+    fn подсказки_словаря_помогают_и_не_вредят() {
+        use crate::quality::{normalize, wer};
+        let id = std::env::var("LLM_DICT_TEST_MODEL").unwrap_or("gigaam-dev-rnnt-c".into());
+        let spec = crate::models::find(&id).expect("модели нет в каталоге");
+        let mut model = GigaAm::load(&spec.dir()).expect("не загрузить модель");
+        let foreign: Vec<String> = "Kubernetes, GitHub, коммит, деплой, Telegram, промпт, Docker, \
+            фронтенд, бэкенд, релиз, Claude, токен, репозиторий, Ollama, рефакторинг"
+            .split(", ")
+            .map(str::to_owned)
+            .collect();
+        let mut cases = Vec::new();
+        for entry in std::fs::read_dir(std::env::var("LLM_DICT_BENCH_DIR").unwrap()).unwrap() {
+            let wav = entry.unwrap().path();
+            if wav.extension().is_some_and(|e| e == "wav") {
+                let text = std::fs::read_to_string(wav.with_extension("txt")).unwrap();
+                let samples = crate::audio::read_wav(&wav.to_string_lossy()).unwrap();
+                cases.push((samples, normalize(&text)));
+            }
+        }
+        let (mut words, mut plain, mut hinted, mut alien) = (0, 0, 0, 0);
+        let (mut missed, mut found, mut changed) = (0, 0, 0);
+        let mut spent = [0.0f64; 2];
+        for (samples, truth) in &cases {
+            let t = std::time::Instant::now();
+            let base = model.transcribe(samples, &[]).unwrap();
+            spent[0] += t.elapsed().as_secs_f64();
+            if let AcousticModel::Native(native) = &mut model.model {
+                let ids = native.transcribe(samples, model.max_tokens).unwrap();
+                let tokens: Vec<&str> = ids
+                    .iter()
+                    .map(|&i| model.vocab.tokens[i].as_str())
+                    .collect();
+                assert_eq!(base, assemble(&tokens), "разбор разошёлся с движком на C");
+            }
+            let heard = normalize(&base);
+            words += truth.len();
+            plain += wer(truth, &heard).0;
+            let t = std::time::Instant::now();
+            let text = model.transcribe(samples, &foreign).unwrap();
+            spent[1] += t.elapsed().as_secs_f64();
+            alien += wer(truth, &normalize(&text)).0;
+            if text != base {
+                changed += 1;
+                println!("посторонние термины:\n  {base}\n  {text}");
+            }
+            let miss = truth
+                .iter()
+                .find(|w| w.chars().count() >= 5 && !heard.contains(w));
+            let Some(miss) = miss else {
+                hinted += wer(truth, &heard).0;
+                continue;
+            };
+            missed += 1;
+            let mut terms = foreign.clone();
+            terms.push(miss.clone());
+            let text = normalize(&model.transcribe(samples, &terms).unwrap());
+            found += usize::from(text.contains(miss));
+            hinted += wer(truth, &text).0;
+        }
+        let rate = |e: usize| 100.0 * e as f64 / words as f64;
+        println!(
+            "записей {}, слов {words}\nбез словаря {:.2}%, {:.0} мс\nпосторонние термины {:.2}%, \
+             {:.0} мс, изменено записей {changed}\nнужный термин {:.2}%, найдено {found} из {missed}",
+            cases.len(), rate(plain), spent[0] * 1e3 / cases.len() as f64, rate(alien),
+            spent[1] * 1e3 / cases.len() as f64, rate(hinted),
+        );
     }
 }

@@ -62,6 +62,10 @@ pub struct Shared {
     pub level: Arc<audio::Level>,
     pub last_error: Mutex<Option<String>>,
     pub last_text: Mutex<Option<String>>,
+    /// Появились исправления, на которых ещё не учились.
+    pub corrected: AtomicBool,
+    /// Номер диктовки, за полем которой идёт наблюдение.
+    watched: AtomicU64,
     pub history: Mutex<Vec<Arc<history::Entry>>>,
     pub hotkey_state: Arc<HotKeyState>,
     pub tap_running: AtomicBool,
@@ -105,6 +109,9 @@ impl Shared {
         );
         crate::clipboard::spawn(clipboard.clone());
         let load_error = config.load_error.clone();
+        if let Err(e) = history::rotate(config.general.history_days) {
+            log::warn!("не обновить срок хранения истории: {e}");
+        }
         let shared = Arc::new(Self {
             config: RwLock::new(config),
             keys: Mutex::new(std::collections::HashMap::new()),
@@ -113,6 +120,8 @@ impl Shared {
             level: Arc::new(audio::Level::default()),
             last_error: Mutex::new(load_error),
             last_text: Mutex::new(None),
+            corrected: AtomicBool::new(true),
+            watched: AtomicU64::new(0),
             history: Mutex::new(history::load(limit).into_iter().map(Arc::new).collect()),
             hotkey_state,
             tap_running: AtomicBool::new(false),
@@ -191,16 +200,44 @@ impl Shared {
 
     fn add_history(&self, entry: history::Entry, limit: usize) {
         let mut hist = self.history.lock().unwrap();
-        let appended = if hist.len() < limit {
-            Some(history::append(&entry))
-        } else {
-            None
-        };
-        hist.insert(0, Arc::new(entry));
-        hist.truncate(limit);
-        if let Err(e) = appended.unwrap_or_else(|| history::replace(&hist)) {
+        if let Err(e) = history::append(&entry) {
             log::warn!("не сохранить историю: {e}");
         }
+        hist.insert(0, Arc::new(entry));
+        hist.truncate(limit);
+    }
+
+    /// Запоминает верный текст диктовки: в истории и рядом с её записью.
+    pub fn correct_history(
+        &self,
+        at: chrono::DateTime<chrono::Local>,
+        text: &str,
+    ) -> anyhow::Result<()> {
+        self.change_history(at, |entry| {
+            entry.corrected = Some(text.to_owned());
+            match &entry.sample {
+                Some(id) => crate::samples::confirm(&crate::samples::dir(), id, text),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn change_history(
+        &self,
+        at: chrono::DateTime<chrono::Local>,
+        change: impl FnOnce(&mut history::Entry) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let mut history = self.history.lock().unwrap();
+        let entry = history
+            .iter_mut()
+            .find(|e| e.at == at)
+            .ok_or_else(|| anyhow::anyhow!("запись уже вытеснена из истории"))?;
+        let mut fixed = entry.as_ref().clone();
+        change(&mut fixed)?;
+        history::update(&fixed)?;
+        *entry = Arc::new(fixed);
+        self.corrected.store(true, Ordering::Release);
+        Ok(())
     }
 
     pub fn clear_history(&self) -> anyhow::Result<()> {
@@ -461,7 +498,10 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
                     continue;
                 };
                 shared.hotkey_state.set_recording(false);
-                let samples = rec.finish();
+                // Куда вставлять, известно в момент остановки: пока идёт
+                // распознавание, пользователь может уйти в другое окно.
+                let target = crate::focus::Target::capture();
+                let audio::Take { samples, raw } = rec.finish();
                 let cfg = shared.config_snapshot();
 
                 if audio::duration_secs(&samples) < MIN_DURATION_SECS {
@@ -473,8 +513,18 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
                 }
                 let started = Instant::now();
                 let spoken = audio::duration_secs(&samples);
-                let result = process(&shared, &mut local, &cfg, samples);
-                record_result(&shared, &cfg, result, started, spoken);
+                let original = cfg
+                    .stt
+                    .save_samples
+                    .then(|| raw.unwrap_or_else(|| samples.clone()));
+                let result = process(&shared, &mut local, &cfg, samples, target.as_ref());
+                // Сохраняем после вставки: диск не должен задерживать текст.
+                let sample = original.and_then(|audio| {
+                    crate::samples::save(&crate::samples::dir(), &audio, chrono::Local::now())
+                        .map_err(|e| log::warn!("не сохранить запись диктовки: {e:#}"))
+                        .ok()
+                });
+                record_result(&shared, &cfg, result, started, spoken, sample);
                 discard_busy_events(&shared, &rx);
                 shared.set_stage(Stage::Idle);
             }
@@ -738,6 +788,9 @@ fn error_entry(cfg: &Config, msg: String, duration_secs: f32, latency_ms: u64) -
         clipboard_before: None,
         error: Some(msg),
         engine: Some(cfg.stt.engine.label().to_string()),
+        corrected: None,
+        observed: None,
+        sample: None,
     }
 }
 
@@ -918,17 +971,29 @@ fn process(
     local: &mut LocalEngines,
     cfg: &Config,
     samples: Vec<f32>,
+    target: Option<&crate::focus::Target>,
 ) -> anyhow::Result<Outcome> {
-    let samples = if cfg.stt.voice_filter_enabled {
-        cfg.stt
-            .voice_profile
-            .as_deref()
-            .and_then(|profile| {
-                crate::voice::filter_samples(&samples, profile, cfg.stt.voice_threshold)
-            })
-            .ok_or_else(|| anyhow::anyhow!("Голос не совпал с образцом или запись слишком тихая"))?
-    } else {
-        samples
+    let mut foreign = false;
+    let samples = match cfg.stt.voice_profile.as_deref() {
+        Some(profile) if cfg.stt.voice_filter_enabled => {
+            if profile.len() == crate::voice::PROFILE_LEN {
+                shared.set_stage(Stage::Transcribing);
+                match local.filter_voice(&samples, profile, cfg.stt.speaker_threshold) {
+                    crate::voice::Verdict::Keep(own) => own,
+                    crate::voice::Verdict::Foreign => {
+                        foreign = true;
+                        samples
+                    }
+                }
+            } else {
+                static TOLD: AtomicBool = AtomicBool::new(false);
+                if !TOLD.swap(true, Ordering::Relaxed) {
+                    shared.notify("Фильтр голоса обновлён: запишите образец заново в настройках");
+                }
+                samples
+            }
+        }
+        _ => samples,
     };
     let duration_secs = audio::duration_secs(&samples);
     shared.set_stage(Stage::Transcribing);
@@ -937,10 +1002,26 @@ fn process(
         anyhow::bail!("распознавание вернуло пустой текст — тишина или слишком тихий микрофон");
     }
 
+    // Чужую речь не вставляем, но и не теряем: фильтр может ошибиться, и тогда
+    // текст берётся из истории или вставкой последнего результата.
+    if foreign {
+        return Ok(Outcome {
+            final_text: raw_text.clone(),
+            raw_text,
+            duration_secs,
+            clipboard_before: None,
+            engine: used_engine,
+            llm_model: None,
+            insertion_error: Some(
+                "Голос не похож на образец — текст не вставлен, он сохранён в истории".into(),
+            ),
+        });
+    }
+
     // Действия, помеченные «после диктовки», прогоняются по порядку.
     // Отказ одного из них не должен ронять всю диктовку: лучше вставить
     // распознанное как есть, чем потерять сказанное.
-    let mut final_text = local.format_dictation(&cfg.stt, used_engine, &raw_text);
+    let mut final_text = local.polish(&cfg.stt, used_engine, &raw_text);
     let mut used_llm: Option<String> = None;
     let after: Vec<_> = cfg
         .actions
@@ -991,8 +1072,15 @@ fn process(
     shared.set_stage(Stage::Inserting);
     wait_keys_released(shared);
     let (clipboard_before, insertion_error) =
-        match insert::insert(&final_text, cfg.general.restore_clipboard) {
-            Ok(previous) => (previous, None),
+        match insert::insert(&final_text, cfg.general.restore_clipboard, target) {
+            Ok((previous, true)) => (previous, None),
+            Ok((previous, false)) => (
+                previous,
+                Some(
+                    "Окно сменилось во время распознавания — текст в буфере обмена, вставьте ⌘V"
+                        .into(),
+                ),
+            ),
             Err(e) => (
                 None,
                 Some(format!("Текст сохранён в истории, но не вставлен: {e}")),
@@ -1016,9 +1104,10 @@ fn record_result(
     result: anyhow::Result<Outcome>,
     started: Instant,
     spoken_secs: f32,
+    sample: Option<String>,
 ) {
     let latency_ms = started.elapsed().as_millis() as u64;
-    let entry = match result {
+    let mut entry = match result {
         Ok(out) => {
             *shared.last_text.lock().unwrap() = Some(out.final_text.clone());
             shared.set_error(out.insertion_error.clone());
@@ -1040,6 +1129,9 @@ fn record_result(
                 clipboard_before: out.clipboard_before,
                 error: out.insertion_error,
                 engine: Some(out.engine.label().to_string()),
+                corrected: None,
+                observed: None,
+                sample: None,
             }
         }
         Err(e) => {
@@ -1052,7 +1144,47 @@ fn record_result(
         }
     };
 
+    entry.sample = sample;
+    let inserted = (entry.error.is_none() && !entry.final_text.is_empty())
+        .then(|| (entry.at, entry.final_text.clone()));
     shared.add_history(entry, cfg.general.history_limit);
+    if let Some((at, text)) = inserted.filter(|_| cfg.stt.learn && cfg.stt.learn_from_field) {
+        watch_field(shared, at, text);
+    }
+}
+
+/// Полторы минуты смотрит, не исправил ли пользователь вставленный текст.
+/// Запоминается только сама исправленная диктовка, остальное содержимое поля
+/// никуда не попадает.
+fn watch_field(shared: &Arc<Shared>, at: chrono::DateTime<chrono::Local>, inserted: String) {
+    let Some(field) = crate::focus::Field::focused() else {
+        return;
+    };
+    let turn = shared.watched.fetch_add(1, Ordering::AcqRel) + 1;
+    let shared = shared.clone();
+    std::thread::spawn(move || {
+        let mut edit = None;
+        for _ in 0..45 {
+            std::thread::sleep(Duration::from_secs(2));
+            // Поле очистили (сообщение ушло) или началась новая диктовка.
+            let text = field.text().filter(|t| !t.trim().is_empty());
+            let Some(text) = text else { break };
+            edit = crate::learning::edited(&inserted, &text);
+            if shared.watched.load(Ordering::Acquire) != turn {
+                break;
+            }
+        }
+        if let Some(edit) = edit {
+            let saved = shared.change_history(at, |entry| {
+                entry.observed = Some(edit);
+                Ok(())
+            });
+            if let Err(e) = saved {
+                log::warn!("не запомнить правку: {e:#}");
+            }
+            shared.wake_ui();
+        }
+    });
 }
 
 /// Дождаться, пока клавиши сочетания отпустят.
@@ -1062,12 +1194,12 @@ fn record_result(
 /// увидит ⌘⌥C, а не ⌘C, ничего не скопирует — и действие тихо упрётся
 /// в таймаут.
 fn wait_keys_released(shared: &Arc<Shared>) {
-    if shared.hotkey_state.diagnostics().0.is_empty() {
+    if !shared.hotkey_state.anything_held() {
         return;
     }
     let wait_until = Instant::now() + Duration::from_millis(1500);
     while Instant::now() < wait_until {
-        if shared.hotkey_state.diagnostics().0.is_empty() {
+        if !shared.hotkey_state.anything_held() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1102,7 +1234,7 @@ fn paste_last(shared: &Arc<Shared>) {
     };
     shared.set_stage(Stage::Inserting);
     wait_keys_released(shared);
-    match insert::insert(&text, cfg.general.restore_clipboard) {
+    match insert::insert(&text, cfg.general.restore_clipboard, None) {
         Ok(_) => {
             shared.set_error(None);
             shared.notify("Вставлено последнее");
@@ -1184,7 +1316,7 @@ fn run_action(shared: &Arc<Shared>, id: &str) {
                             // и Electron его не отдают. Но ⌘C только что
                             // сработал в этой же программе, значит выделение
                             // на месте: вставляем поверх него.
-                            insert::insert(&result, cfg.general.restore_clipboard)?;
+                            insert::insert(&result, cfg.general.restore_clipboard, None)?;
                             replaced = true;
                         } else {
                             insert::write_clipboard(&result)?;
@@ -1244,6 +1376,9 @@ fn run_action(shared: &Arc<Shared>, id: &str) {
                     } else {
                         action.endpoint.provider.label().to_string()
                     }),
+                    corrected: None,
+                    observed: None,
+                    sample: None,
                 };
                 shared.add_history(entry, cfg.general.history_limit);
             }

@@ -30,6 +30,17 @@ int gigaam_transcribe(gigaam *g, const float *pcm, size_t n, int max_tokens, int
  * кадров или −1; буфер освобождается free(). */
 int gigaam_encode(gigaam *g, const float *pcm, size_t n, float **out);
 
+/* Шаги декодера по отдельности — для поиска с подсказками словаря в Rust.
+ * GIGAAM_HID — ширина состояний и проекций. */
+#define GIGAAM_HID 320
+int gigaam_vocab_size(const gigaam *g);
+/* Проекция выхода энкодера [кадры][768] в [кадры][GIGAAM_HID]; 0 или −1. */
+int gigaam_project(gigaam *g, const float *enc, int frames, float *out);
+/* Шаг предиктора: обновляет h и c, пишет проекцию в pred. */
+void gigaam_predict(const gigaam *g, int token, float *h, float *c, float *pred);
+/* Логиты joint для кадра и состояния предиктора, gigaam_vocab_size чисел. */
+void gigaam_joint(const gigaam *g, const float *frame, const float *pred, float *logits);
+
 /* Время по этапам последнего вызова, секунды: признаки, энкодер, декодер. */
 void gigaam_timings(const gigaam *g, double *mel, double *enc, double *dec);
 

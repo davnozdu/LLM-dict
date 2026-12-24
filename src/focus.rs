@@ -41,6 +41,38 @@ fn focused_window(pid: i32) -> Option<CFType> {
     attribute(&app, "AXFocusedWindow")
 }
 
+/// Поле, в которое только что вставили диктовку.
+pub struct Field(CFType);
+
+// Как и у `Target`: удерживаемая ссылка, которой владеет один поток.
+unsafe impl Send for Field {}
+
+impl Field {
+    pub fn focused() -> Option<Self> {
+        let raw = unsafe { AXUIElementCreateApplication(crate::macos::frontmost_app_pid()?) };
+        if raw.is_null() {
+            return None;
+        }
+        let app = unsafe { CFType::wrap_under_create_rule(raw) };
+        unsafe {
+            AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.25);
+        }
+        let field = attribute(&app, "AXFocusedUIElement")?;
+        unsafe {
+            AXUIElementSetMessagingTimeout(field.as_CFTypeRef(), 0.25);
+        }
+        // Поля паролей не читаем никогда.
+        let subrole = attribute(&field, "AXSubrole").and_then(|v| v.downcast::<CFString>());
+        (subrole.is_none_or(|s| s != "AXSecureTextField")).then_some(Self(field))
+    }
+
+    pub fn text(&self) -> Option<String> {
+        attribute(&self.0, "AXValue")?
+            .downcast::<CFString>()
+            .map(|s| s.to_string())
+    }
+}
+
 pub struct Target {
     pub pid: i32,
     window: Option<CFType>,
@@ -69,7 +101,9 @@ impl Target {
             return false;
         }
         match &self.window {
-            Some(expected) => focused_window(self.pid).is_some_and(|now| now == *expected),
+            // Занятая программа может не ответить вовремя: та же программа
+            // впереди — этого достаточно, отказ потерял бы вставку зря.
+            Some(expected) => focused_window(self.pid).is_none_or(|now| now == *expected),
             None => true,
         }
     }

@@ -11,7 +11,7 @@
 //! выход энкодера отличается в пределах квантования активаций.
 
 use anyhow::{bail, Result};
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 
 /// Имя файла весов в папке модели.
@@ -30,6 +30,7 @@ extern "C" {
         err_len: usize,
     ) -> *mut Raw;
     fn gigaam_close(g: *mut Raw);
+    #[cfg(test)]
     fn gigaam_transcribe(
         g: *mut Raw,
         pcm: *const f32,
@@ -38,8 +39,17 @@ extern "C" {
         ids: *mut c_int,
         cap: c_int,
     ) -> c_int;
+    fn gigaam_encode(g: *mut Raw, pcm: *const f32, n: usize, out: *mut *mut f32) -> c_int;
+    fn gigaam_vocab_size(g: *const Raw) -> c_int;
+    fn gigaam_project(g: *mut Raw, enc: *const f32, frames: c_int, out: *mut f32) -> c_int;
+    fn gigaam_predict(g: *const Raw, token: c_int, h: *mut f32, c: *mut f32, pred: *mut f32);
+    fn gigaam_joint(g: *const Raw, frame: *const f32, pred: *const f32, logits: *mut f32);
+    fn free(p: *mut c_void);
     fn gigaam_error(g: *const Raw) -> *const c_char;
 }
+
+/// Ширина состояний предиктора, `GIGAAM_HID`.
+const HID: usize = 320;
 
 /// Больше восьми потоков не нужно: на M2 Pro узкие ядра отстают и держат
 /// остальных на барьере — то же, что замерено для tinyasr.
@@ -78,7 +88,43 @@ impl Native {
         Ok(Self { raw })
     }
 
-    /// Номера токенов для записи 16 кГц, моно.
+    fn error(&self) -> anyhow::Error {
+        // SAFETY: строка ошибки принадлежит движку и жива, пока жив он.
+        let msg = unsafe { CStr::from_ptr(gigaam_error(self.raw)) }.to_string_lossy();
+        anyhow::anyhow!("свой движок GigaAM: {msg}")
+    }
+
+    /// Запись после энкодера — готова к декодированию в `crate::beam`.
+    pub fn encode(&mut self, samples: &[f32]) -> Result<Encoded<'_>> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: срез жив до конца вызова; буфер выделяет движок.
+        let count = unsafe { gigaam_encode(self.raw, samples.as_ptr(), samples.len(), &mut raw) };
+        if count < 0 {
+            return Err(self.error());
+        }
+        let mut frames = vec![0.0; count as usize * HID];
+        // SAFETY: в raw лежит count кадров; frames вмещает их проекции. Буфер
+        // выделен malloc, освобождается один раз и дальше не используется.
+        let rc = unsafe {
+            let rc = gigaam_project(self.raw, raw, count, frames.as_mut_ptr());
+            free(raw.cast());
+            rc
+        };
+        if rc != 0 {
+            return Err(self.error());
+        }
+        // SAFETY: движок открыт.
+        let vocab = unsafe { gigaam_vocab_size(self.raw) } as usize;
+        Ok(Encoded {
+            native: self,
+            frames,
+            vocab,
+        })
+    }
+
+    /// Номера токенов для записи 16 кГц, моно: декодер целиком на C. Рабочий
+    /// путь идёт через `encode`, этот остаётся эталоном для сверки.
+    #[cfg(test)]
     pub fn transcribe(&mut self, samples: &[f32], max_tokens: usize) -> Result<Vec<usize>> {
         // Кадр энкодера — 40 мс (640 сэмплов), на кадр не больше max_tokens.
         let cap = (samples.len() / 640 + 4) * max_tokens.max(1);
@@ -95,12 +141,76 @@ impl Native {
             )
         };
         if count < 0 {
-            // SAFETY: строка ошибки принадлежит движку и жива, пока жив он.
-            let msg = unsafe { CStr::from_ptr(gigaam_error(self.raw)) }.to_string_lossy();
-            bail!("свой движок GigaAM: {msg}");
+            return Err(self.error());
         }
         ids.truncate(count as usize);
         Ok(ids.into_iter().map(|id| id as usize).collect())
+    }
+}
+
+pub struct Encoded<'a> {
+    native: &'a Native,
+    frames: Vec<f32>,
+    vocab: usize,
+}
+
+/// Состояние предиктора: LSTM и его проекция для joint.
+pub struct Predictor {
+    h: [f32; HID],
+    c: [f32; HID],
+    pred: [f32; HID],
+}
+
+impl crate::beam::Transducer for Encoded<'_> {
+    type State = Predictor;
+
+    fn frames(&self) -> usize {
+        self.frames.len() / HID
+    }
+
+    fn blank(&self) -> usize {
+        self.vocab - 1
+    }
+
+    fn predict(&self, state: Option<&Predictor>, token: usize) -> Predictor {
+        let mut next = match state {
+            Some(s) => Predictor {
+                h: s.h,
+                c: s.c,
+                pred: [0.0; HID],
+            },
+            None => Predictor {
+                h: [0.0; HID],
+                c: [0.0; HID],
+                pred: [0.0; HID],
+            },
+        };
+        assert!(token < self.vocab);
+        // SAFETY: все массивы длиной GIGAAM_HID, токен в пределах словаря.
+        unsafe {
+            gigaam_predict(
+                self.native.raw,
+                token as c_int,
+                next.h.as_mut_ptr(),
+                next.c.as_mut_ptr(),
+                next.pred.as_mut_ptr(),
+            )
+        };
+        next
+    }
+
+    fn logits(&self, frame: usize, state: &Predictor, out: &mut Vec<f32>) {
+        out.resize(self.vocab, 0.0);
+        let frame = &self.frames[frame * HID..(frame + 1) * HID];
+        // SAFETY: кадр и проекция длиной GIGAAM_HID, выход — размером со словарь.
+        unsafe {
+            gigaam_joint(
+                self.native.raw,
+                frame.as_ptr(),
+                state.pred.as_ptr(),
+                out.as_mut_ptr(),
+            )
+        };
     }
 }
 
