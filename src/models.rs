@@ -68,6 +68,30 @@ pub struct ModelFile {
     pub size: u64,
 }
 
+const V4_BASE: ModelFile = ModelFile {
+    name: crate::gigaam_native::WEIGHTS_FILE,
+    url: concat!(
+        "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
+        "9123fb7f45878479e57200e207c7b483e82f7dc4/gigaam_v4.gamc"
+    ),
+    size: 250_668_416,
+};
+const V4_VOCAB: ModelFile = ModelFile {
+    name: crate::gigaam::V4_RNNT_VOCAB_FILE,
+    url: concat!(
+        "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
+        "9123fb7f45878479e57200e207c7b483e82f7dc4/v4_rnnt_e2e_vocab.txt"
+    ),
+    size: 9_982,
+};
+const V4_CONFIG: ModelFile = ModelFile {
+    name: crate::gigaam::CONFIG_FILE,
+    url: concat!(
+        "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
+        "9123fb7f45878479e57200e207c7b483e82f7dc4/config.json"
+    ),
+    size: 136,
+};
 pub struct ModelSpec {
     pub id: &'static str,
     pub engine: Engine,
@@ -288,32 +312,15 @@ pub static CATALOG: &[ModelSpec] = &[
                читаются прямо из файла: память процесса +1 МБ вместо +425 МБ, \
                и при нехватке памяти они не уходят в своп. Распознаёт на пятую \
                часть быстрее, текст тот же.",
-        files: &[
-            ModelFile {
-                name: crate::gigaam_native::WEIGHTS_FILE,
-                url: concat!(
-                    "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
-                    "9123fb7f45878479e57200e207c7b483e82f7dc4/gigaam_v4.gamc"
-                ),
-                size: 250_668_416,
-            },
-            ModelFile {
-                name: crate::gigaam::V4_RNNT_VOCAB_FILE,
-                url: concat!(
-                    "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
-                    "9123fb7f45878479e57200e207c7b483e82f7dc4/v4_rnnt_e2e_vocab.txt"
-                ),
-                size: 9_982,
-            },
-            ModelFile {
-                name: crate::gigaam::CONFIG_FILE,
-                url: concat!(
-                    "https://huggingface.co/davnozdubv/gigaam-v4-rnnt-c/resolve/",
-                    "9123fb7f45878479e57200e207c7b483e82f7dc4/config.json"
-                ),
-                size: 136,
-            },
-        ],
+        files: &[V4_BASE, V4_VOCAB, V4_CONFIG],
+    },
+    ModelSpec {
+        id: crate::gigaam_dev::ID,
+        engine: Engine::GigaAm,
+        title: "GigaAM-Dev (свой движок)",
+        note: "Для русской диктовки с английскими IT-терминами. Использует веса установленной GigaAM v4 на C, если они есть. Работает независимо от неё.",
+        // GAMC ставим последним: для сборки нужны обе головы.
+        files: &[V4_VOCAB, V4_CONFIG, crate::gigaam_dev::DECODER, crate::gigaam_dev::JOINT, V4_BASE],
     },
     // tinyasr: движок свой, веса свои — общих файлов с ONNX-моделями нет.
     // Адреса закреплены на коммите: библиотека берётся из той же ревизии, и
@@ -581,24 +588,35 @@ async fn download_async(spec: &ModelSpec, progress: &Progress) -> Result<()> {
             progress.downloaded.fetch_add(file.size, Ordering::Relaxed);
             continue;
         }
-        let mut resp = interruptible(client.get(file.url).send(), progress, timeout)
-            .await??
-            .error_for_status()?;
-        // RAII удаляет неполный файл при отмене, таймауте и ошибке диска.
+        // Изменяем только временную копию. Исходная v4 может быть открыта через mmap.
+        let dev = spec.id == crate::gigaam_dev::ID;
         let mut out = tempfile::NamedTempFile::new_in(&dir)?;
-        let mut got = 0u64;
-        while let Some(bytes) = interruptible(resp.chunk(), progress, timeout).await?? {
-            got += bytes.len() as u64;
-            if file.size > 0 && got > file.size {
-                bail!("{}: сервер передал больше ожидаемого размера", file.name);
+        let shared = dev && [V4_BASE.name, V4_CONFIG.name, V4_VOCAB.name].contains(&file.name);
+        let base = models_dir().join("gigaam-v4-e2e-rnnt-c").join(file.name);
+        if shared && std::fs::metadata(&base).is_ok_and(|m| m.len() == file.size) {
+            std::fs::copy(base, out.path())?;
+            progress.downloaded.fetch_add(file.size, Ordering::Relaxed);
+        } else {
+            let mut resp = interruptible(client.get(file.url).send(), progress, timeout)
+                .await??
+                .error_for_status()?;
+            let mut got = 0u64;
+            while let Some(bytes) = interruptible(resp.chunk(), progress, timeout).await?? {
+                got += bytes.len() as u64;
+                if file.size > 0 && got > file.size {
+                    bail!("{}: сервер передал больше ожидаемого размера", file.name);
+                }
+                out.write_all(&bytes)?;
+                progress
+                    .downloaded
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
             }
-            out.write_all(&bytes)?;
-            progress
-                .downloaded
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            if file.size > 0 && got != file.size {
+                bail!("{}: получено {} байт вместо {}", file.name, got, file.size);
+            }
         }
-        if file.size > 0 && got != file.size {
-            bail!("{}: получено {} байт вместо {}", file.name, got, file.size);
+        if dev && file.name == V4_BASE.name {
+            crate::gigaam_dev::convert(out.as_file_mut(), &dir)?;
         }
         out.as_file().sync_all()?;
         if progress.cancel.load(Ordering::Relaxed) {

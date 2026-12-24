@@ -2801,7 +2801,7 @@ dependencies = [
 
 [[package]]
 name = "llm-dict"
-version = "0.16.27"
+version = "0.16.28"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2831,6 +2831,7 @@ dependencies = [
  "rustfft",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tiny_http",
  "tinyasr",

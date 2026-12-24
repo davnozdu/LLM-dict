@@ -1039,11 +1039,18 @@ gigaam *gigaam_open(const char *path, int threads, char *err, size_t err_len) {
     g->dft_cos = malloc(sizeof(float) * NBIN * NFFT);
     g->dft_sin = malloc(sizeof(float) * NBIN * NFFT);
     if (!g->dft_cos || !g->dft_sin) { fail(g, "не хватило памяти", NULL); goto bad; }
+    /* У ДПФ всего NFFT разных фаз. */
+    float cs[NFFT], sn[NFFT];
+    for (int j = 0; j < NFFT; j++) {
+        double a = 2.0 * M_PI * j / NFFT;
+        cs[j] = (float)cos(a);
+        sn[j] = (float)-sin(a);
+    }
     for (int k = 0; k < NBIN; k++)
         for (int i = 0; i < NFFT; i++) {
-            double a = 2.0 * M_PI * (double)((long)k * i % NFFT) / NFFT;
-            g->dft_cos[k * NFFT + i] = (float)cos(a);
-            g->dft_sin[k * NFFT + i] = (float)-sin(a);
+            int phase = k * i % NFFT;
+            g->dft_cos[k * NFFT + i] = cs[phase];
+            g->dft_sin[k * NFFT + i] = sn[phase];
         }
 
     /* фронтенд */

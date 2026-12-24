@@ -16,6 +16,7 @@ mod engine;
 mod focus;
 mod fonts;
 mod gigaam;
+mod gigaam_dev;
 mod gigaam_format;
 mod gigaam_native;
 mod history;

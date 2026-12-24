@@ -482,6 +482,7 @@ mod tests {
             (Engine::TinyAsr, "tinyasr-en-ru-uk", "ru"),
             (Engine::TinyAsr, "tinyasr-en-ru-uk", "auto"),
             (Engine::GigaAm, "gigaam-v4-e2e-rnnt-c", "ru"),
+            (Engine::GigaAm, crate::gigaam_dev::ID, "ru"),
         ];
         let index: usize = std::env::var("LLM_DICT_BENCH_MODEL")
             .ok()
@@ -533,7 +534,7 @@ mod tests {
             );
         }
         println!(
-            "\n{id} ({lang}): загрузка {load:.2} с, первый вызов {first:.2} с, \
+            "\n{id} ({lang}): загрузка {load:.4} с, первый вызов {first:.3} с, \
              память +{:.0} МБ (процесс {} МБ), декод {median:.2} с на {total_audio:.1} с \
              речи ({:.0}x), WER {:.1}% ({errors} из {words} слов)\n",
             (after as f64 - before as f64) / 1024.0,
