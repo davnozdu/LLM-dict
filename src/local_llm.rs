@@ -529,96 +529,6 @@ fn is_cyrillic(c: char) -> bool {
     ('\u{0400}'..='\u{04FF}').contains(&c)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_token_budget_is_exact_and_checked() {
-        assert_eq!(generation_limits(100, 1).unwrap(), (4096, 1));
-        assert_eq!(generation_limits(100, 15).unwrap(), (4096, 15));
-        assert!(generation_limits(100, 0).is_err());
-        assert!(generation_limits(100, usize::MAX).is_err());
-        assert!(generation_limits(32700, 100).is_err());
-    }
-
-    #[test]
-    fn default_budget_fits_large_context_prompts() {
-        let b = default_budget(15_000, 256);
-        assert!(b > 0);
-        let (n_ctx, budget) = generation_limits(15_000, b).unwrap();
-        assert_eq!(n_ctx, N_CTX_MAX);
-        assert_eq!(budget, b);
-    }
-
-    #[test]
-    fn flush_utf8_recovers_after_invalid_byte() {
-        let mut out = Vec::new();
-        let mut sent = 0usize;
-        let mut chunks = Vec::new();
-
-        out.extend_from_slice(&[b'a', 0xFF, 0xD0]); // 'a', битый байт, начало 'П'
-        assert!(flush_utf8(&out, &mut sent, &mut |s| {
-            chunks.push(s.to_string());
-            true
-        }));
-        assert_eq!(chunks, vec!["a", "\u{FFFD}"]);
-        assert_eq!(sent, 2);
-
-        out.push(0x9F); // второй байт 'П'
-        assert!(flush_utf8(&out, &mut sent, &mut |s| {
-            chunks.push(s.to_string());
-            true
-        }));
-        assert_eq!(chunks, vec!["a", "\u{FFFD}", "П"]);
-        assert_eq!(sent, 4);
-    }
-
-    #[test]
-    fn free_form_preserves_quotes_code_and_meaningful_prefix() {
-        for text in ["\"hello\"", "Ответ: 42", "```json\n{\"ok\": true}\n```"] {
-            let generated = Generated {
-                raw: text.into(),
-                hit_budget: false,
-            };
-            let result = sanitize("Сохрани формат", &generated, Guard::FreeForm).unwrap();
-            assert_eq!(crate::typography::normalize(&result), text);
-        }
-    }
-
-    #[test]
-    fn free_form_still_rejects_empty_and_truncated_answers() {
-        let empty = Generated {
-            raw: "<think>thinking</think>  ".into(),
-            hit_budget: false,
-        };
-        assert_eq!(
-            sanitize("текст", &empty, Guard::FreeForm),
-            Err(Reject::Empty)
-        );
-        let truncated = Generated {
-            raw: "Незаконченный ответ".into(),
-            hit_budget: true,
-        };
-        assert_eq!(
-            sanitize("текст", &truncated, Guard::FreeForm),
-            Err(Reject::Runaway)
-        );
-    }
-
-    #[test]
-    fn correction_still_removes_model_wrappers() {
-        let generated = Generated {
-            raw: "Исправленный текст: Привет, мир!".into(),
-            hit_budget: false,
-        };
-        assert_eq!(
-            sanitize("Привет мир", &generated, Guard::Correction).unwrap(),
-            "Привет, мир!"
-        );
-    }
-}
-
 /// Загруженная языковая модель и отсчёт её простоя.
 ///
 /// Живёт в том же потоке, что и `LocalEngines`, и подчиняется общему правилу
@@ -710,5 +620,95 @@ impl LocalLlm {
         if let Err(e) = self.ensure(model_id) {
             log::warn!("предзагрузка языковой модели {model_id}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_token_budget_is_exact_and_checked() {
+        assert_eq!(generation_limits(100, 1).unwrap(), (4096, 1));
+        assert_eq!(generation_limits(100, 15).unwrap(), (4096, 15));
+        assert!(generation_limits(100, 0).is_err());
+        assert!(generation_limits(100, usize::MAX).is_err());
+        assert!(generation_limits(32700, 100).is_err());
+    }
+
+    #[test]
+    fn default_budget_fits_large_context_prompts() {
+        let b = default_budget(15_000, 256);
+        assert!(b > 0);
+        let (n_ctx, budget) = generation_limits(15_000, b).unwrap();
+        assert_eq!(n_ctx, N_CTX_MAX);
+        assert_eq!(budget, b);
+    }
+
+    #[test]
+    fn flush_utf8_recovers_after_invalid_byte() {
+        let mut out = Vec::new();
+        let mut sent = 0usize;
+        let mut chunks = Vec::new();
+
+        out.extend_from_slice(&[b'a', 0xFF, 0xD0]); // 'a', битый байт, начало 'П'
+        assert!(flush_utf8(&out, &mut sent, &mut |s| {
+            chunks.push(s.to_string());
+            true
+        }));
+        assert_eq!(chunks, vec!["a", "\u{FFFD}"]);
+        assert_eq!(sent, 2);
+
+        out.push(0x9F); // второй байт 'П'
+        assert!(flush_utf8(&out, &mut sent, &mut |s| {
+            chunks.push(s.to_string());
+            true
+        }));
+        assert_eq!(chunks, vec!["a", "\u{FFFD}", "П"]);
+        assert_eq!(sent, 4);
+    }
+
+    #[test]
+    fn free_form_preserves_quotes_code_and_meaningful_prefix() {
+        for text in ["\"hello\"", "Ответ: 42", "```json\n{\"ok\": true}\n```"] {
+            let generated = Generated {
+                raw: text.into(),
+                hit_budget: false,
+            };
+            let result = sanitize("Сохрани формат", &generated, Guard::FreeForm).unwrap();
+            assert_eq!(crate::typography::normalize(&result), text);
+        }
+    }
+
+    #[test]
+    fn free_form_still_rejects_empty_and_truncated_answers() {
+        let empty = Generated {
+            raw: "<think>thinking</think>  ".into(),
+            hit_budget: false,
+        };
+        assert_eq!(
+            sanitize("текст", &empty, Guard::FreeForm),
+            Err(Reject::Empty)
+        );
+        let truncated = Generated {
+            raw: "Незаконченный ответ".into(),
+            hit_budget: true,
+        };
+        assert_eq!(
+            sanitize("текст", &truncated, Guard::FreeForm),
+            Err(Reject::Runaway)
+        );
+    }
+
+    #[test]
+    fn correction_still_removes_model_wrappers() {
+        let generated = Generated {
+            raw: "Исправленный текст: Привет, мир!".into(),
+            hit_budget: false,
+        };
+        assert_eq!(
+            sanitize("Привет мир", &generated, Guard::Correction).unwrap(),
+            "Привет, мир!"
+        );
     }
 }
