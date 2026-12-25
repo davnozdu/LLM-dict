@@ -18,8 +18,12 @@ use std::time::{Duration, Instant};
 pub const CHUNK: usize = 1600; // 100 ms: ten 10 ms frames per ONNX call.
 const HOP: usize = 160;
 const FFT: usize = 320;
-const DELAY: usize = 320;
+/// 10 мс перекрытия окон и 40 мс заглядывания самой модели вперёд.
+const DELAY: usize = 800;
 const MODEL: &[u8] = include_bytes!("../assets/denoise/model.onnx");
+/// Сколько ждать хвост после остановки. На него уходит до двух блоков, обычно
+/// 2–15 мс; дальше выгоднее отдать исходную запись.
+const FINISH_LIMIT: Duration = Duration::from_millis(60);
 const STATE_NAMES: [&str; 9] = [
     "erb_c0_buf",
     "df_c0_buf",
@@ -31,6 +35,22 @@ const STATE_NAMES: [&str; 9] = [
     "coefs_buf",
     "df_spec_buf",
 ];
+
+/// Доля исходного звука в результате: шум ослабляется не больше чем на 6 дБ.
+///
+/// Полная очистка вместе с шумом стирает тихие согласные, и распознавание от
+/// неё хуже, чем без всякой очистки. На 70 записях с шумом 0 дБ ошибок в словах
+/// 29,7% при полной очистке, 18,2% без неё и 16,4% при мягкой.
+const KEEP: f32 = 0.5;
+
+/// Подмешивает исходный звук к очищенному. Складывать можно только точно
+/// совмещённые по времени записи, иначе получится эхо.
+pub fn soften(raw: &[f32], mut clean: Vec<f32>) -> Vec<f32> {
+    for (c, r) in clean.iter_mut().zip(raw) {
+        *c = KEEP * r + (1.0 - KEEP) * *c;
+    }
+    clean
+}
 
 pub struct Denoiser {
     session: Session,
@@ -321,13 +341,13 @@ impl Stream {
             .is_ok();
         self.active = false;
         if sent {
-            if let Ok(clean) = rx.recv_timeout(Duration::from_millis(30)) {
+            if let Ok(clean) = rx.recv_timeout(FINISH_LIMIT) {
                 if clean.len() == raw.len() {
                     log::info!(
                         "шумоподавление: завершение за {:.1} мс",
                         started.elapsed().as_secs_f64() * 1000.0
                     );
-                    return clean;
+                    return soften(&raw, clean);
                 }
             }
         }
@@ -364,7 +384,7 @@ fn serve(engine: &mut Denoiser, rx: Receiver<Command>) {
                     pending.drain(..n);
                 }
                 Command::Finish(id, len, reply) if current == Some(id) => {
-                    // Flush the partial chunk and the 20 ms algorithmic delay.
+                    // Flush the partial chunk and the 50 ms algorithmic delay.
                     let n = (pending.len() + DELAY).div_ceil(CHUNK) * CHUNK;
                     pending.resize(n, 0.0);
                     for chunk in pending.chunks_exact(CHUNK) {
@@ -425,6 +445,29 @@ mod tests {
         assert!(silence.iter().all(|x| x.abs() < 1e-10));
     }
 
+    /// Очищенный звук должен совпадать с исходным по времени. До 0.17.1
+    /// задержка модели была занижена на 480 сэмплов, и у каждой диктовки
+    /// пропадали последние 30 мс. Сдвиг виден по остатку белого шума: он
+    /// похож на исходный только при точном совпадении.
+    #[test]
+    fn output_is_aligned_with_input() {
+        let mut seed = 1u32;
+        let x: Vec<f32> = (0..32_000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as f32 / u32::MAX as f32 - 0.5) * 0.4
+            })
+            .collect();
+        let y = Denoiser::load().unwrap().enhance(&x).unwrap();
+        let score = |lag: isize| -> f32 {
+            (2_000..30_000)
+                .map(|i: usize| x[i] * y[i.wrapping_add_signed(lag)])
+                .sum()
+        };
+        let best = (-1_000..1_000).max_by(|&i, &j| score(i).total_cmp(&score(j)));
+        assert_eq!(best, Some(0), "сдвиг очищенного звука");
+    }
+
     #[test]
     fn worker_handles_partial_chunks_cancellation_and_recording_ids() {
         let mut engine = Denoiser::load().unwrap();
@@ -447,6 +490,11 @@ mod tests {
         assert_eq!(clean, expected);
         drop(tx);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn softening_limits_attenuation() {
+        assert_eq!(soften(&[1.0, -0.5], vec![0.0, -0.5]), [KEEP, -0.5]);
     }
 
     #[test]
@@ -510,7 +558,7 @@ mod latency_test {
     fn paced_stream_finishes_without_offline_catchup() {
         let mut engine = Denoiser::load().unwrap();
         let raw: Vec<f32> = (0..48037).map(|i| (i as f32 * 0.081).sin() * 0.2).collect();
-        let expected = engine.enhance(&raw).unwrap();
+        let expected = soften(&raw, engine.enhance(&raw).unwrap());
         let (tx, rx) = mpsc::sync_channel(8);
         let worker = std::thread::spawn(move || serve(&mut engine, rx));
         tx.send(Command::Start(7)).unwrap();

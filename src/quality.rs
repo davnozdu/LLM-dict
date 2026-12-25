@@ -92,7 +92,7 @@ pub fn run(cfg: &Config, dir: &Path) -> Result<()> {
         let hear = |local: &mut LocalEngines, cfg: &Config, audio: &[f32]| {
             stt::transcribe(local, cfg, "", engine, audio)
         };
-        let clean = denoiser.enhance(&samples)?;
+        let clean = crate::denoise::soften(&samples, denoiser.enhance(&samples)?);
         denoiser.reset()?;
 
         let base = hear(&mut local, &plain, &samples)?;

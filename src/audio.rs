@@ -263,7 +263,12 @@ pub fn start(level: Arc<Level>, noise_suppression: bool) -> Result<Recording> {
             }
         };
 
-        let err_fn = |e| log::error!("ошибка потока записи: {e}");
+        let err_fn = |e: cpal::Error| match e.kind() {
+            // Перегрузка звуковой системы. Все 14 случаев, которые удалось
+            // сопоставить с историей, пришлись на сам запуск микрофона.
+            cpal::ErrorKind::Xrun => log::warn!("заминка звуковой системы при записи"),
+            _ => log::error!("ошибка потока записи: {e}"),
+        };
         let mut converted = Vec::new();
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_input_stream(

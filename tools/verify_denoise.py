@@ -16,6 +16,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 REV = "87b4d587038bf1c64cc5473da5c1af39cd970329"
 CACHE = ROOT / "target" / "denoise-reference" / "fast_dpdfnet"
+# Overlap-add (160) plus the model look-ahead (640): upstream Ceva code drops
+# win_len * 2 = 640 samples after a centered ISTFT.
+DELAY = 800
 OUT = ROOT / "target" / "denoise-parity"
 
 
@@ -42,9 +45,9 @@ def main():
              + rng.normal(0, 0.04, len(t))).astype(np.float32)
     engine = FastDPDFNet(ROOT / "assets" / "denoise" / "model.onnx")
     state = engine.create_stream()
-    padded = np.pad(x, (0, (len(x)+320+1599)//1600*1600-len(x)))
+    padded = np.pad(x, (0, (len(x)+DELAY+1599)//1600*1600-len(x)))
     parts = [engine.process_chunk(padded[i:i+1600], state) for i in range(0,len(padded),1600)]
-    expected = np.concatenate(parts)[320:320+len(x)]
+    expected = np.concatenate(parts)[DELAY:DELAY+len(x)]
     OUT.mkdir(parents=True, exist_ok=True)
     x.astype('<f4').tofile(OUT / 'input.f32')
     expected.astype('<f4').tofile(OUT / 'expected.f32')

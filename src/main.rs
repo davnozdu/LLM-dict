@@ -443,7 +443,7 @@ fn main() -> eframe::Result<()> {
                 started.elapsed().as_secs_f64() * 1000.0
             );
             let started = std::time::Instant::now();
-            let clean = cleaner.enhance(&samples)?;
+            let clean = denoise::soften(&samples, cleaner.enhance(&samples)?);
             let elapsed = started.elapsed().as_secs_f64();
             std::fs::write(&args[3], audio::to_wav(&clean)?)?;
             println!(
