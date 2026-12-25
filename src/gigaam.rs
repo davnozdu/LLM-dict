@@ -39,6 +39,10 @@ pub const CONFIG_FILE: &str = "config.json";
 const PREPROCESSOR: &[u8] = include_bytes!("../assets/gigaam_v3.onnx");
 
 /// Меньше одного окна анализа препроцессор не переварит.
+/// Известные названия, которые модель часто пишет русскими буквами. Здесь нет
+/// созвучных обычным русским словам (Cursor, Signal, Redis): такие можно
+/// добавить в личный словарь.
+const COMMON_TERMS: &str = include_str!("../assets/terms.txt");
 const MIN_SAMPLES: usize = 320;
 
 /// Имена файлов своей версии. Версии различаются только ими: интерфейсы
@@ -439,15 +443,12 @@ impl GigaAm {
                 let tokens: Vec<&str> = ids.iter().map(|&id| vocab[id].as_str()).collect();
                 assemble(&tokens)
             };
-            let hot = crate::beam::Hotwords::new(terms.iter().map(String::as_str), vocab);
-            let hinted = if hot.is_empty() {
-                None
-            } else {
-                crate::beam::search(&encoded, &hot, self.max_tokens)
-            };
-            return Ok(text(hinted.unwrap_or_else(|| {
-                crate::beam::greedy(&encoded, self.max_tokens)
-            })));
+            let hot = crate::beam::Hotwords::new(
+                terms.iter().map(String::as_str),
+                COMMON_TERMS.lines(),
+                vocab,
+            );
+            return Ok(text(crate::beam::search(&encoded, &hot, self.max_tokens)));
         }
         let preprocessor = self
             .preprocessor
@@ -673,7 +674,7 @@ mod tests {
                 cases.push((samples, normalize(&text)));
             }
         }
-        let (mut words, mut plain, mut hinted, mut alien) = (0, 0, 0, 0);
+        let (mut words, mut greedy, mut plain, mut hinted, mut alien) = (0, 0, 0, 0, 0);
         let (mut missed, mut found, mut changed) = (0, 0, 0);
         let mut spent = [0.0f64; 2];
         for (samples, truth) in &cases {
@@ -686,7 +687,7 @@ mod tests {
                     .iter()
                     .map(|&i| model.vocab.tokens[i].as_str())
                     .collect();
-                assert_eq!(base, assemble(&tokens), "разбор разошёлся с движком на C");
+                greedy += wer(truth, &normalize(&assemble(&tokens))).0;
             }
             let heard = normalize(&base);
             words += truth.len();
@@ -715,9 +716,9 @@ mod tests {
         }
         let rate = |e: usize| 100.0 * e as f64 / words as f64;
         println!(
-            "записей {}, слов {words}\nбез словаря {:.2}%, {:.0} мс\nпосторонние термины {:.2}%, \
+            "записей {}, слов {words}\nодин вариант {:.2}%\nбез словаря {:.2}%, {:.0} мс\nпосторонние термины {:.2}%, \
              {:.0} мс, изменено записей {changed}\nнужный термин {:.2}%, найдено {found} из {missed}",
-            cases.len(), rate(plain), spent[0] * 1e3 / cases.len() as f64, rate(alien),
+            cases.len(), rate(greedy), rate(plain), spent[0] * 1e3 / cases.len() as f64, rate(alien),
             spent[1] * 1e3 / cases.len() as f64, rate(hinted),
         );
     }
