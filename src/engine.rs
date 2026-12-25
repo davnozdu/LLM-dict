@@ -352,12 +352,16 @@ pub fn spawn(shared: Arc<Shared>) -> Sender<HotKeyEvent> {
 fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
     let mut recording: Option<audio::Recording> = None;
     let mut dictation_delay = DictationDelay::default();
+    let mut early: Option<audio::Recording> = None;
     // Модели живут здесь: загрузка занимает секунды, повторять её на каждую
     // фразу бессмысленно. Владеет ими только этот поток.
     let mut local = LocalEngines::default();
     let mut cycle = ClipboardCycle::default();
 
     {
+        // Первое обращение к звуковой системе занимает до 100 мс. Спрашиваем
+        // только имя устройства: сам микрофон при этом не включается.
+        std::thread::spawn(audio::input_device_name);
         let cfg = shared.config_snapshot();
         if cfg.stt.noise_suppression {
             crate::denoise::warmup();
@@ -412,6 +416,15 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
             _ => Duration::ZERO,
         };
         let event = dictation_delay.handle(event, delay, Instant::now());
+        match dictation_delay.early_mic(event.as_ref()) {
+            // Ошибку покажет обычный запуск, если это и правда диктовка.
+            EarlyMic::Open if early.is_none() && recording.is_none() => {
+                early = open_microphone(&shared).ok();
+            }
+            EarlyMic::Open | EarlyMic::Use => {}
+            // Поток записи закроется сам: действие его не ждёт.
+            EarlyMic::Close => early = None,
+        }
 
         // Проверка пределов до разбора события: остановиться надо и тогда,
         // когда пользователь ничего не нажимает.
@@ -440,7 +453,7 @@ fn worker(shared: Arc<Shared>, rx: Receiver<HotKeyEvent>) {
                 if recording.is_some() {
                     continue;
                 }
-                recording = begin_recording(&shared);
+                recording = begin_recording(&shared, early.take());
             }
 
             HotKeyEvent::CancelRecording => {
@@ -553,12 +566,34 @@ fn dictation_transition_delay(cfg: &Config, event: &HotKeyEvent) -> Duration {
     }
 }
 
+/// Что делать с микрофоном, пока неясно, диктовка это или начало макроса.
+#[derive(Debug, PartialEq)]
+enum EarlyMic {
+    /// Клавиша нажата: пишем сразу, но на экране пока ничего не показываем.
+    Open,
+    /// Это диктовка: записанное за время паузы идёт в дело.
+    Use,
+    /// Это не диктовка: записанное выбрасываем.
+    Close,
+}
+
 #[derive(Default)]
 struct DictationDelay {
     pending: Option<(HotKeyEvent, Instant)>,
 }
 
 impl DictationDelay {
+    /// `event` — то, что вернул `handle`.
+    fn early_mic(&self, event: Option<&HotKeyEvent>) -> EarlyMic {
+        if matches!(self.pending, Some((HotKeyEvent::StartRecording, _))) {
+            EarlyMic::Open
+        } else if event == Some(&HotKeyEvent::StartRecording) {
+            EarlyMic::Use
+        } else {
+            EarlyMic::Close
+        }
+    }
+
     fn timeout(&self, now: Instant) -> Option<Duration> {
         self.pending
             .as_ref()
@@ -593,12 +628,16 @@ impl DictationDelay {
     }
 }
 
-fn begin_recording(shared: &Shared) -> Option<audio::Recording> {
-    shared.set_stage(Stage::Recording);
-    match audio::start(
+fn open_microphone(shared: &Shared) -> anyhow::Result<audio::Recording> {
+    audio::start(
         shared.level.clone(),
         shared.config_snapshot().stt.noise_suppression,
-    ) {
+    )
+}
+
+fn begin_recording(shared: &Shared, early: Option<audio::Recording>) -> Option<audio::Recording> {
+    shared.set_stage(Stage::Recording);
+    match early.map_or_else(|| open_microphone(shared), Ok) {
         Ok(rec) => {
             shared.set_error(None);
             if shared.config_snapshot().general.play_sounds {
@@ -1434,7 +1473,7 @@ pub fn hotkey_mode_hint(mode: HotKeyMode) -> &'static str {
 mod tests {
     use super::{
         collect_bindings, dictation_transition_delay, next_cycle_pos, recording_event,
-        DictationDelay, MACRO_GRACE, PASTE_LAST_ACTION_ID,
+        DictationDelay, EarlyMic, MACRO_GRACE, PASTE_LAST_ACTION_ID,
     };
     use crate::actions::TextAction;
     use crate::binding::{Binding, K_RIGHT_COMMAND as CMD, K_RIGHT_OPTION as OPT};
@@ -1552,6 +1591,38 @@ mod tests {
                 )
                 .is_empty());
         }
+    }
+
+    /// Микрофон открывается по самому нажатию, а не после паузы на макрос:
+    /// иначе у клавиши, вложенной в сочетания, терялось начало фразы.
+    #[test]
+    fn microphone_opens_on_press_and_closes_if_it_was_a_macro() {
+        let now = Instant::now();
+        let press = || {
+            let mut delay = DictationDelay::default();
+            let event = delay.handle(Some(HotKeyEvent::StartRecording), MACRO_GRACE, now);
+            assert_eq!(delay.early_mic(event.as_ref()), EarlyMic::Open);
+            delay
+        };
+
+        let mut delay = press();
+        let event = delay.handle(None, Duration::ZERO, now + MACRO_GRACE);
+        assert_eq!(delay.early_mic(event.as_ref()), EarlyMic::Use);
+
+        for other in [
+            HotKeyEvent::Action("macro".into()),
+            HotKeyEvent::CancelRecording,
+            HotKeyEvent::StopRecording,
+        ] {
+            let mut delay = press();
+            let event = delay.handle(Some(other), Duration::ZERO, now);
+            assert_eq!(delay.early_mic(event.as_ref()), EarlyMic::Close);
+        }
+
+        // Отложенная остановка идущей записи микрофон не открывает.
+        let mut delay = DictationDelay::default();
+        let event = delay.handle(Some(HotKeyEvent::StopRecording), MACRO_GRACE, now);
+        assert_eq!(delay.early_mic(event.as_ref()), EarlyMic::Close);
     }
 
     #[test]
