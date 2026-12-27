@@ -28,6 +28,49 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
+/* Умеет ли процессор умножать матрицы int8 (i8mm). */
+static int has_i8mm(void) {
+    static int known = -1;
+    if (known < 0) {
+        int yes = 0;
+#if defined(__linux__)
+        yes = (getauxval(26 /* AT_HWCAP2 */) >> 13) & 1;
+#elif defined(__APPLE__)
+        size_t n = sizeof yes;
+        if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &yes, &n, NULL, 0)) yes = 0;
+#endif
+        if (getenv("GIGAAM_NO_I8MM")) yes = 0;
+        known = yes;
+    }
+    return known;
+}
+
+/* exp по четыре числа, относительная ошибка около 2e-7. */
+static inline float32x4_t vexp(float32x4_t x) {
+    x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.0f)), vdupq_n_f32(88.0f));
+    float32x4_t n = vrndnq_f32(vmulq_n_f32(x, 1.44269504088896341f));
+    float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
+    r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
+    float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+    p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, r);
+    return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(vcvtq_s32_f32(n), 23)));
+}
+static inline float32x4_t vsigm(float32x4_t v) {
+    float32x4_t one = vdupq_n_f32(1.0f);
+    return vdivq_f32(one, vaddq_f32(one, vexp(vnegq_f32(v))));
+}
 #endif
 
 /* ============================== пул потоков ============================== */
@@ -357,27 +400,68 @@ static void k4x4(const int8_t *w, size_t ldw, const int8_t *x, size_t ldx, int K
 }
 #endif
 
+#if defined(__aarch64__)
+/* Две строки по K (кратно 16) — вперемежку по 8 байт, как любит smmla. */
+static void pack2(const int8_t *a, const int8_t *b, int K, int8_t *o) {
+    for (int k = 0; k < K; k += 8, o += 16) vst1q_s8(o, vcombine_s8(vld1_s8(a + k), vld1_s8(b + k)));
+}
+
+/* 4 строки весов x 8 строк активаций; и те и другие уже переложены pack2. r[строка активаций][вес]. */
+__attribute__((target("i8mm")))
+static void m4x8(const int8_t *w, const int8_t *x, int K, int32_t r[8][4]) {
+    int32x4_t c0 = vdupq_n_s32(0), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0;
+    int32x4_t d0 = c0, d1 = c0, d2 = c0, d3 = c0, d4 = c0, d5 = c0, d6 = c0, d7 = c0;
+    const int8_t *w0 = w, *w1 = w + 2 * (size_t)K;
+    const int8_t *x0 = x, *x1 = x + 2 * (size_t)K, *x2 = x + 4 * (size_t)K, *x3 = x + 6 * (size_t)K;
+    /* Два набора сумм: иначе умножители ждут предыдущий результат. */
+    for (int k = 0; k < 2 * K; k += 32) {
+        int8x16_t a = vld1q_s8(w0 + k), b = vld1q_s8(w1 + k);
+        int8x16_t p = vld1q_s8(x0 + k), q = vld1q_s8(x1 + k), s = vld1q_s8(x2 + k), u = vld1q_s8(x3 + k);
+        c0 = vmmlaq_s32(c0, p, a); c1 = vmmlaq_s32(c1, p, b);
+        c2 = vmmlaq_s32(c2, q, a); c3 = vmmlaq_s32(c3, q, b);
+        c4 = vmmlaq_s32(c4, s, a); c5 = vmmlaq_s32(c5, s, b);
+        c6 = vmmlaq_s32(c6, u, a); c7 = vmmlaq_s32(c7, u, b);
+        a = vld1q_s8(w0 + k + 16); b = vld1q_s8(w1 + k + 16);
+        p = vld1q_s8(x0 + k + 16); q = vld1q_s8(x1 + k + 16); s = vld1q_s8(x2 + k + 16); u = vld1q_s8(x3 + k + 16);
+        d0 = vmmlaq_s32(d0, p, a); d1 = vmmlaq_s32(d1, p, b);
+        d2 = vmmlaq_s32(d2, q, a); d3 = vmmlaq_s32(d3, q, b);
+        d4 = vmmlaq_s32(d4, s, a); d5 = vmmlaq_s32(d5, s, b);
+        d6 = vmmlaq_s32(d6, u, a); d7 = vmmlaq_s32(d7, u, b);
+    }
+    c0 = vaddq_s32(c0, d0); c1 = vaddq_s32(c1, d1); c2 = vaddq_s32(c2, d2); c3 = vaddq_s32(c3, d3);
+    c4 = vaddq_s32(c4, d4); c5 = vaddq_s32(c5, d5); c6 = vaddq_s32(c6, d6); c7 = vaddq_s32(c7, d7);
+#define OUT2(i, l, h) \
+    vst1q_s32(r[i], vcombine_s32(vget_low_s32(l), vget_low_s32(h))); \
+    vst1q_s32(r[i + 1], vcombine_s32(vget_high_s32(l), vget_high_s32(h)));
+    OUT2(0, c0, c1) OUT2(2, c2, c3) OUT2(4, c4, c5) OUT2(6, c6, c7)
+#undef OUT2
+}
+#endif
+
 /* ============================== рабочие буферы ============================== */
 
 typedef struct {
     int8_t *xq;
     float *xs;
     int32_t *xsum;
-    size_t cap;
+    int8_t *xp; /* активации, переложенные для i8mm */
+    size_t cap, rows;
 } qbuf_t;
 
 static int qbuf_fit(qbuf_t *b, int T, int K) {
     size_t need = (size_t)T * K;
-    if (need <= b->cap && b->xs) return 0;
-    free(b->xq); free(b->xs); free(b->xsum);
+    if (need <= b->cap && b->xs && (size_t)T <= b->rows) return 0;
+    free(b->xq); free(b->xs); free(b->xsum); free(b->xp);
     b->xq = malloc(need + 64);
-    b->xs = malloc(sizeof(float) * (size_t)(T + 4));
-    b->xsum = malloc(sizeof(int32_t) * (size_t)(T + 4));
+    b->xp = malloc(need + 64);
+    b->xs = malloc(sizeof(float) * (size_t)(need / 256 + T + 4));
+    b->xsum = malloc(sizeof(int32_t) * (size_t)(need / 256 + T + 4));
     b->cap = need;
-    return (b->xq && b->xs && b->xsum) ? 0 : -1;
+    b->rows = need / 256 + T + 4;
+    return (b->xq && b->xs && b->xsum && b->xp) ? 0 : -1;
 }
 
-static void qbuf_free(qbuf_t *b) { free(b->xq); free(b->xs); free(b->xsum); memset(b, 0, sizeof *b); }
+static void qbuf_free(qbuf_t *b) { free(b->xq); free(b->xs); free(b->xsum); free(b->xp); memset(b, 0, sizeof *b); }
 
 /* ============================== линейный слой ============================== */
 
@@ -389,6 +473,7 @@ typedef struct {
     float *y;
     int ldy;
     int act; /* 1 — SiLU на входе (квантуется уже после неё) */
+    int mm;  /* считать через i8mm */
 } lin_ctx;
 
 static inline float silu(float v) { return v / (1.0f + expf(-v)); }
@@ -402,13 +487,27 @@ static void quant_worker(int tid, int nt, void *vc) {
     for (int t = a; t < b; t++) {
         const float *row = c->x + (size_t)t * c->ldx;
         if (tmp) {
-            for (int k = 0; k < K; k++) tmp[k] = silu(row[k]);
+            int k = 0;
+#if defined(__aarch64__)
+            for (; k + 4 <= K; k += 4) { float32x4_t v = vld1q_f32(row + k); vst1q_f32(tmp + k, vmulq_f32(v, vsigm(v))); }
+#endif
+            for (; k < K; k++) tmp[k] = silu(row[k]);
             row = tmp;
         }
         c->q->xs[t] = quant_row(row, c->q->xq + (size_t)t * K, K, &c->q->xsum[t]);
     }
     free(tmp);
 }
+
+#if defined(__aarch64__)
+static void pack_worker(int tid, int nt, void *vc) {
+    lin_ctx *c = vc;
+    int K = c->L->in, a, b;
+    split(c->T / 8 * 4, 1, tid, nt, &a, &b);
+    for (int p = a; p < b; p++)
+        pack2(c->q->xq + (size_t)2 * p * K, c->q->xq + ((size_t)2 * p + 1) * K, K, c->q->xp + (size_t)2 * p * K);
+}
+#endif
 
 static void gemm_worker(int tid, int nt, void *vc) {
     lin_ctx *c = vc;
@@ -420,6 +519,9 @@ static void gemm_worker(int tid, int nt, void *vc) {
     const float *xs = c->q->xs;
     const int32_t *xsum = c->q->xsum;
     int o = o0;
+#if defined(__aarch64__)
+    int8_t *wp = c->mm && T >= 8 ? malloc((size_t)4 * K) : NULL;
+#endif
     for (; o + 4 <= o1; o += 4) {
         const int8_t *W = L->w + (size_t)o * K;
         float ws[4], wz[4], bb[4];
@@ -429,6 +531,21 @@ static void gemm_worker(int tid, int nt, void *vc) {
             bb[j] = L->b ? L->b[o + j] : 0.0f;
         }
         int t = 0;
+#if defined(__aarch64__)
+        if (wp) {
+            pack2(W, W + K, K, wp);
+            pack2(W + 2 * (size_t)K, W + 3 * (size_t)K, K, wp + 2 * (size_t)K);
+            float32x4_t vb = vld1q_f32(bb), vw = vld1q_f32(ws), vz = vld1q_f32(wz);
+            for (; t + 8 <= T; t += 8) {
+                int32_t r[8][4];
+                m4x8(wp, c->q->xp + (size_t)t * K, K, r);
+                for (int i = 0; i < 8; i++) {
+                    float32x4_t v = vfmsq_n_f32(vcvtq_f32_s32(vld1q_s32(r[i])), vz, (float)xsum[t + i]);
+                    vst1q_f32(c->y + (size_t)(t + i) * c->ldy + o, vfmaq_f32(vb, vmulq_n_f32(vw, xs[t + i]), v));
+                }
+            }
+        }
+#endif
         if ((K & 15) == 0)
             for (; t + 4 <= T; t += 4) {
                 int32_t r[4][4];
@@ -448,6 +565,9 @@ static void gemm_worker(int tid, int nt, void *vc) {
                 yt[j] = bb[j] + s * ws[j] * ((float)dot_i8(W + (size_t)j * K, xt, K) - wz[j] * z);
         }
     }
+#if defined(__aarch64__)
+    free(wp);
+#endif
     for (; o < o1; o++) {
         const int8_t *W = L->w + (size_t)o * K;
         for (int t = 0; t < T; t++) {
@@ -460,8 +580,12 @@ static void gemm_worker(int tid, int nt, void *vc) {
 /* y[T][out] = L(x[T][in]); act — SiLU перед слоем. */
 static int linear(gigaam *g, qbuf_t *q, const float *x, int ldx, int T, const qlin *L, float *y, int ldy, int act) {
     if (qbuf_fit(q, T, L->in)) return -1;
-    lin_ctx c = { x, T, ldx, q, L, y, ldy, act };
+    lin_ctx c = { x, T, ldx, q, L, y, ldy, act, 0 };
     pool_run(&g->pool, quant_worker, &c);
+#if defined(__aarch64__)
+    c.mm = has_i8mm() && (L->in & 15) == 0;
+    if (c.mm) pool_run(&g->pool, pack_worker, &c);
+#endif
     pool_run(&g->pool, gemm_worker, &c);
     return 0;
 }
@@ -477,7 +601,23 @@ static void flin_worker(int tid, int nt, void *vc) {
         const float *xt = c->x + (size_t)t * c->K;
         float *yt = c->y + (size_t)t * c->O;
         if (!c->tr) {
-            for (int o = 0; o < c->O; o++) {
+            int o = 0;
+#if defined(__aarch64__)
+            for (; o + 4 <= c->O && (c->K & 7) == 0; o += 4) {
+                const float *w0 = c->w + (size_t)o * c->K, *w1 = w0 + c->K, *w2 = w1 + c->K, *w3 = w2 + c->K;
+                float32x4_t z = vdupq_n_f32(0), a0 = z, a1 = z, a2 = z, a3 = z, b0 = z, b1 = z, b2 = z, b3 = z;
+                for (int k = 0; k < c->K; k += 8) {
+                    float32x4_t p = vld1q_f32(xt + k), q = vld1q_f32(xt + k + 4);
+                    a0 = vfmaq_f32(a0, vld1q_f32(w0 + k), p); b0 = vfmaq_f32(b0, vld1q_f32(w0 + k + 4), q);
+                    a1 = vfmaq_f32(a1, vld1q_f32(w1 + k), p); b1 = vfmaq_f32(b1, vld1q_f32(w1 + k + 4), q);
+                    a2 = vfmaq_f32(a2, vld1q_f32(w2 + k), p); b2 = vfmaq_f32(b2, vld1q_f32(w2 + k + 4), q);
+                    a3 = vfmaq_f32(a3, vld1q_f32(w3 + k), p); b3 = vfmaq_f32(b3, vld1q_f32(w3 + k + 4), q);
+                }
+                float32x4_t s = vpaddq_f32(vpaddq_f32(vaddq_f32(a0, b0), vaddq_f32(a1, b1)), vpaddq_f32(vaddq_f32(a2, b2), vaddq_f32(a3, b3)));
+                vst1q_f32(yt + o, c->b ? vaddq_f32(s, vld1q_f32(c->b + o)) : s);
+            }
+#endif
+            for (; o < c->O; o++) {
                 const float *w = c->w + (size_t)o * c->K;
                 float s = c->b ? c->b[o] : 0.0f;
                 int k = 0;
@@ -494,7 +634,15 @@ static void flin_worker(int tid, int nt, void *vc) {
             }
         } else {
             for (int o = 0; o < c->O; o++) yt[o] = c->b ? c->b[o] : 0.0f;
-            for (int k = 0; k < c->K; k++) {
+            int k = 0;
+            for (; k + 8 <= c->K; k += 8) {
+                const float *w = c->w + (size_t)k * c->O, *x = xt + k;
+                int O = c->O;
+                for (int o = 0; o < O; o++)
+                    yt[o] += x[0] * w[o] + x[1] * w[O + o] + x[2] * w[2 * O + o] + x[3] * w[3 * O + o] +
+                             x[4] * w[4 * O + o] + x[5] * w[5 * O + o] + x[6] * w[6 * O + o] + x[7] * w[7 * O + o];
+            }
+            for (; k < c->K; k++) {
                 float v = xt[k];
                 const float *w = c->w + (size_t)k * c->O;
                 for (int o = 0; o < c->O; o++) yt[o] += v * w[o];
@@ -507,6 +655,24 @@ static void flinear(gigaam *g, const float *x, int T, int K, const float *w, con
     fl_ctx c = { x, w, b, y, T, K, O, tr };
     if ((size_t)T * K * O < 200000) flin_worker(0, 1, &c);
     else pool_run(&g->pool, flin_worker, &c);
+}
+
+/* Скалярное произведение, n кратно 16. */
+static inline float dotf(const float *a, const float *b, int n) {
+#if defined(__aarch64__)
+    float32x4_t z = vdupq_n_f32(0), s0 = z, s1 = z, s2 = z, s3 = z;
+    for (int i = 0; i < n; i += 16) {
+        s0 = vfmaq_f32(s0, vld1q_f32(a + i), vld1q_f32(b + i));
+        s1 = vfmaq_f32(s1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+        s2 = vfmaq_f32(s2, vld1q_f32(a + i + 8), vld1q_f32(b + i + 8));
+        s3 = vfmaq_f32(s3, vld1q_f32(a + i + 12), vld1q_f32(b + i + 12));
+    }
+    return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+#else
+    float s = 0;
+    for (int i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+#endif
 }
 
 /* ============================== признаки ============================== */
@@ -530,7 +696,20 @@ static void mel_worker(int tid, int nt, void *vc) {
         for (int k = 0; k < NBIN; k++) {
             const float *cs = g->dft_cos + (size_t)k * NFFT, *sn = g->dft_sin + (size_t)k * NFFT;
             float re = 0, im = 0;
+#if defined(__aarch64__)
+            float32x4_t z = vdupq_n_f32(0), r0 = z, r1 = z, r2 = z, r3 = z, i0 = z, i1 = z, i2 = z, i3 = z;
+            for (int i = 0; i < NFFT; i += 16) {
+                float32x4_t a0 = vld1q_f32(frame + i), a1 = vld1q_f32(frame + i + 4), a2 = vld1q_f32(frame + i + 8), a3 = vld1q_f32(frame + i + 12);
+                r0 = vfmaq_f32(r0, a0, vld1q_f32(cs + i)); r1 = vfmaq_f32(r1, a1, vld1q_f32(cs + i + 4));
+                r2 = vfmaq_f32(r2, a2, vld1q_f32(cs + i + 8)); r3 = vfmaq_f32(r3, a3, vld1q_f32(cs + i + 12));
+                i0 = vfmaq_f32(i0, a0, vld1q_f32(sn + i)); i1 = vfmaq_f32(i1, a1, vld1q_f32(sn + i + 4));
+                i2 = vfmaq_f32(i2, a2, vld1q_f32(sn + i + 8)); i3 = vfmaq_f32(i3, a3, vld1q_f32(sn + i + 12));
+            }
+            re = vaddvq_f32(vaddq_f32(vaddq_f32(r0, r1), vaddq_f32(r2, r3)));
+            im = vaddvq_f32(vaddq_f32(vaddq_f32(i0, i1), vaddq_f32(i2, i3)));
+#else
             for (int i = 0; i < NFFT; i++) { re += frame[i] * cs[i]; im += frame[i] * sn[i]; }
+#endif
             power[k] = re * re + im * im;
         }
         float *out = c->feat + (size_t)f * NMEL;
@@ -575,14 +754,22 @@ static void conv_worker(int tid, int nt, void *vc) {
                 const float *row = c->in + ((size_t)ci * c->Ti + ti) * c->Fi;
                 for (int j = 0; j < 3; j++) {
                     float wv = w[ci * 9 + i * 3 + j];
-                    for (int f = 0; f < c->Fo; f++) {
-                        int fi = f * c->st + j - c->pf;
-                        if (fi >= 0 && fi < c->Fi) o[f] += wv * row[fi];
-                    }
+                    int d = j - c->pf, f0 = d < 0 ? 1 : 0, f1 = (c->Fi - 1 - d) / c->st + 1;
+                    if (f1 > c->Fo) f1 = c->Fo;
+                    const float *restrict in = row;
+                    float *restrict to = o;
+                    if (c->st == 1) for (int f = f0; f < f1; f++) to[f] += wv * in[f + d];
+                    else for (int f = f0; f < f1; f++) to[f] += wv * in[2 * f + d];
                 }
             }
         if (c->act)
-            for (int f = 0; f < c->Fo; f++) o[f] = silu(o[f]);
+{
+            int f = 0;
+#if defined(__aarch64__)
+            for (; f + 4 <= c->Fo; f += 4) { float32x4_t v = vld1q_f32(o + f); vst1q_f32(o + f, vmulq_f32(v, vsigm(v))); }
+#endif
+            for (; f < c->Fo; f++) o[f] = silu(o[f]);
+        }
     }
 }
 
@@ -626,13 +813,18 @@ static void cnx_pw_worker(int tid, int nt, void *vc) {
         for (int m = 0; m < 192; m++) {
             float s = g->pw1_b[m];
             const float *w = g->pw1 + m * 64;
-            for (int ch = 0; ch < 64; ch++) s += w[ch] * in[ch];
-            mid[m] = silu(s);
+            s += dotf(w, in, 64);
+            mid[m] = s;
         }
+#if defined(__aarch64__)
+        for (int m = 0; m < 192; m += 4) { float32x4_t v = vld1q_f32(mid + m); vst1q_f32(mid + m, vmulq_f32(v, vsigm(v))); }
+#else
+        for (int m = 0; m < 192; m++) mid[m] = silu(mid[m]);
+#endif
         for (int ch = 0; ch < 64; ch++) {
             float s = g->pw2_b[ch];
             const float *w = g->pw2 + ch * 192;
-            for (int m = 0; m < 192; m++) s += w[m] * mid[m];
+            s += dotf(w, mid, 192);
             c->x[(size_t)ch * P + p] += s;
         }
     }
@@ -649,6 +841,87 @@ typedef struct {
     float *out;      /* [T][heads*32] */
 } attn_ctx;
 
+#if defined(__aarch64__)
+/* По голове за раз: ключи и значения головы переложены подряд, запросы идут по четыре. */
+static void attn_worker(int tid, int nt, void *vc) {
+    attn_ctx *c = vc;
+    int H = c->heads, T = c->T, Tv = c->Tv, D = H * QD, a, b;
+    split(H * T, 4, tid, nt, &a, &b);
+    int P = (Tv + 7) / 8 * 8;
+    float *kp = malloc(sizeof(float) * (size_t)P * QD), *vp = malloc(sizeof(float) * (size_t)Tv * QD);
+    float *sc = malloc(sizeof(float) * (size_t)P * 4);
+    if (!kp || !vp || !sc) { free(kp); free(vp); free(sc); return; }
+    int packed = -1;
+    for (int idx = a; idx < b;) {
+        int h = idx / T, t = idx % T, m = 4;
+        if (m > b - idx) m = b - idx;
+        if (m > T - t) m = T - t;
+        if (packed != h) {
+            packed = h;
+            for (int j = 0; j < P; j++) /* [j / 8][QD][8] */
+                for (int d = 0; d < QD; d++)
+                    kp[(size_t)(j / 8) * 8 * QD + d * 8 + j % 8] = j < Tv ? c->qk[(size_t)j * 2 * D + D + h * QD + d] : 0.0f;
+            for (int j = 0; j < Tv; j++) memcpy(vp + (size_t)j * QD, c->vg + (size_t)j * 3 * D + h * QD, QD * sizeof(float));
+        }
+        const float *q[4];
+        for (int i = 0; i < 4; i++) q[i] = c->qk + (size_t)(t + (i < m ? i : 0)) * 2 * D + h * QD;
+        for (int j = 0; j < P; j += 8) {
+            const float *k = kp + (size_t)j * QD;
+            float32x4_t z = vdupq_n_f32(0), s0 = z, s1 = z, s2 = z, s3 = z, u0 = z, u1 = z, u2 = z, u3 = z;
+            for (int d = 0; d < QD; d++, k += 8) {
+                float32x4_t x = vld1q_f32(k), y = vld1q_f32(k + 4);
+                s0 = vfmaq_n_f32(s0, x, q[0][d]); u0 = vfmaq_n_f32(u0, y, q[0][d]);
+                s1 = vfmaq_n_f32(s1, x, q[1][d]); u1 = vfmaq_n_f32(u1, y, q[1][d]);
+                s2 = vfmaq_n_f32(s2, x, q[2][d]); u2 = vfmaq_n_f32(u2, y, q[2][d]);
+                s3 = vfmaq_n_f32(s3, x, q[3][d]); u3 = vfmaq_n_f32(u3, y, q[3][d]);
+            }
+            vst1q_f32(sc + j, s0); vst1q_f32(sc + j + 4, u0);
+            vst1q_f32(sc + P + j, s1); vst1q_f32(sc + P + j + 4, u1);
+            vst1q_f32(sc + 2 * P + j, s2); vst1q_f32(sc + 2 * P + j + 4, u2);
+            vst1q_f32(sc + 3 * P + j, s3); vst1q_f32(sc + 3 * P + j + 4, u3);
+        }
+        float inv[4];
+        for (int i = 0; i < 4; i++) {
+            float *s = sc + (size_t)i * P;
+            for (int j = Tv; j < P; j++) s[j] = -1e30f;
+            float32x4_t mx = vdupq_n_f32(-INFINITY), sum = vdupq_n_f32(0);
+            for (int j = 0; j < P; j += 4) mx = vmaxq_f32(mx, vld1q_f32(s + j));
+            mx = vdupq_n_f32(vmaxvq_f32(mx));
+            for (int j = 0; j < P; j += 4) {
+                float32x4_t e = vexp(vsubq_f32(vld1q_f32(s + j), mx));
+                vst1q_f32(s + j, e);
+                sum = vaddq_f32(sum, e);
+            }
+            inv[i] = 1.0f / vaddvq_f32(sum);
+        }
+        float acc[4][QD];
+        const float *p0 = sc, *p1 = sc + P, *p2 = sc + 2 * (size_t)P, *p3 = sc + 3 * (size_t)P;
+        for (int d = 0; d < QD; d += 8) {
+            const float *v = vp + d;
+            float32x4_t z = vdupq_n_f32(0), s0 = z, s1 = z, s2 = z, s3 = z, u0 = z, u1 = z, u2 = z, u3 = z;
+            for (int j = 0; j < Tv; j++, v += QD) {
+                float32x4_t x = vld1q_f32(v), y = vld1q_f32(v + 4);
+                s0 = vfmaq_n_f32(s0, x, p0[j]); u0 = vfmaq_n_f32(u0, y, p0[j]);
+                s1 = vfmaq_n_f32(s1, x, p1[j]); u1 = vfmaq_n_f32(u1, y, p1[j]);
+                s2 = vfmaq_n_f32(s2, x, p2[j]); u2 = vfmaq_n_f32(u2, y, p2[j]);
+                s3 = vfmaq_n_f32(s3, x, p3[j]); u3 = vfmaq_n_f32(u3, y, p3[j]);
+            }
+            vst1q_f32(acc[0] + d, s0); vst1q_f32(acc[0] + d + 4, u0);
+            vst1q_f32(acc[1] + d, s1); vst1q_f32(acc[1] + d + 4, u1);
+            vst1q_f32(acc[2] + d, s2); vst1q_f32(acc[2] + d + 4, u2);
+            vst1q_f32(acc[3] + d, s3); vst1q_f32(acc[3] + d + 4, u3);
+        }
+        for (int i = 0; i < m; i++) {
+            const float *go = c->vg + (size_t)(t + i) * 3 * D + 2 * D + h * QD;
+            float *o = c->out + (size_t)(t + i) * D + h * QD;
+            for (int d = 0; d < QD; d += 4)
+                vst1q_f32(o + d, vmulq_f32(vmulq_n_f32(vld1q_f32(acc[i] + d), inv[i]), vsigm(vld1q_f32(go + d))));
+        }
+        idx += m;
+    }
+    free(kp); free(vp); free(sc);
+}
+#else
 static void attn_worker(int tid, int nt, void *vc) {
     attn_ctx *c = vc;
     int H = c->heads, T = c->T, D = H * QD;
@@ -690,6 +963,7 @@ static void attn_worker(int tid, int nt, void *vc) {
     }
     free(sc);
 }
+#endif
 
 /* Подготовка q и k (RoPE и масштаб) и v (гейт) — по кадрам. */
 typedef struct { float *qk, *vg; int T, heads; } prep_ctx;
@@ -718,7 +992,11 @@ static void prep_worker(int tid, int nt, void *vc) {
             }
         }
         float *v = c->vg + (size_t)t * 3 * D;
+#if defined(__aarch64__)
+        for (int d = 0; d < D; d += 4) vst1q_f32(v + d, vmulq_f32(vld1q_f32(v + d), vsigm(vld1q_f32(v + D + d))));
+#else
         for (int d = 0; d < D; d++) v[d] *= sigm(v[D + d]);
+#endif
     }
 }
 
