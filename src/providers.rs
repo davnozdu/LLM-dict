@@ -68,13 +68,13 @@ pub struct PromptError {
 }
 
 impl PromptError {
-    fn unavailable(error: anyhow::Error) -> Self {
+    pub(crate) fn unavailable(error: anyhow::Error) -> Self {
         Self {
             kind: Failure::Unavailable,
             error,
         }
     }
-    fn rejected(error: anyhow::Error) -> Self {
+    pub(crate) fn rejected(error: anyhow::Error) -> Self {
         Self {
             kind: Failure::Rejected,
             error,
@@ -244,6 +244,24 @@ pub fn run_prompt(
         return Err(PromptError::rejected(anyhow!(
             "нечего обрабатывать: текст пустой"
         )));
+    }
+    if endpoint.provider.signs_in() {
+        // Подписка ChatGPT говорит только на Responses API и без ключа:
+        // общий путь через /chat/completions ей не подходит.
+        require_network(crate::chatgpt::API).map_err(PromptError::unavailable)?;
+        let out = crate::chatgpt::run_prompt(
+            &endpoint.model,
+            &crate::typography::prompt(system_prompt),
+            context,
+            text,
+        )?;
+        let out = crate::typography::normalize(out.trim());
+        if out.is_empty() {
+            return Err(PromptError::unavailable(anyhow!(
+                "модель вернула пустой ответ"
+            )));
+        }
+        return Ok(out);
     }
     let base_url = endpoint.base_url();
     if base_url.trim().is_empty() {

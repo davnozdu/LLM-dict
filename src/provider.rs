@@ -17,6 +17,10 @@ pub enum Provider {
     DeepSeek,
     /// Свой адрес: локальный сервер или что-то ещё OpenAI-совместимое.
     Custom,
+    /// Подписка ChatGPT Plus или Pro: вход через OpenAI вместо ключа,
+    /// тратится лимит плана. Только для текстовых действий — распознавать
+    /// речь этот путь не умеет.
+    ChatGpt,
     /// Модель внутри самого приложения: llama.cpp, без сервера и без сети.
     /// Какая именно — задаётся один раз в настройках, а не у каждого действия.
     Local,
@@ -31,6 +35,7 @@ impl Provider {
             Provider::Gemini => "Gemini",
             Provider::DeepSeek => "DeepSeek",
             Provider::Custom => "Свой адрес",
+            Provider::ChatGpt => "ChatGPT (подписка)",
             Provider::Local => "Локальная модель",
         }
     }
@@ -43,14 +48,26 @@ impl Provider {
             Provider::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
             Provider::DeepSeek => "https://api.deepseek.com/v1",
             Provider::Custom => "",
+            Provider::ChatGpt => crate::chatgpt::API,
             // Адреса нет: запрос никуда не уходит.
             Provider::Local => "",
         }
     }
 
-    /// Ollama крутится на своей машине и ключа не спрашивает.
+    /// Ollama крутится на своей машине и ключа не спрашивает, а ChatGPT
+    /// вместо ключа входит в аккаунт.
     pub fn needs_key(self) -> bool {
-        !matches!(self, Provider::Ollama | Provider::Local)
+        !matches!(self, Provider::Ollama | Provider::Local | Provider::ChatGpt)
+    }
+
+    /// Вместо ключа — вход в аккаунт.
+    pub fn signs_in(self) -> bool {
+        matches!(self, Provider::ChatGpt)
+    }
+
+    /// Умеет распознавать речь: у ChatGPT по подписке API распознавания нет.
+    pub fn transcribes(self) -> bool {
+        !matches!(self, Provider::Local | Provider::ChatGpt)
     }
 
     /// Имя записи в связке ключей. У каждого поставщика свой ключ.
@@ -62,7 +79,7 @@ impl Provider {
             Provider::Gemini => "gemini_api_key",
             Provider::DeepSeek => "deepseek_api_key",
             Provider::Custom => "custom_api_key",
-            Provider::Local => "",
+            Provider::ChatGpt | Provider::Local => "",
         }
     }
 
@@ -73,7 +90,7 @@ impl Provider {
             Provider::OllamaCloud => Some("https://ollama.com/settings/keys"),
             Provider::Gemini => Some("https://aistudio.google.com/apikey"),
             Provider::DeepSeek => Some("https://platform.deepseek.com/api_keys"),
-            Provider::Ollama | Provider::Custom | Provider::Local => None,
+            Provider::Ollama | Provider::Custom | Provider::ChatGpt | Provider::Local => None,
         }
     }
 
@@ -85,6 +102,8 @@ impl Provider {
             Provider::Gemini => "gemini-2.5-flash",
             Provider::DeepSeek => "deepseek-chat",
             Provider::Custom => "",
+            // Набор моделей зависит от аккаунта: выбирается из списка плана.
+            Provider::ChatGpt => "",
             // Модель берётся из общей настройки, у действия её нет.
             Provider::Local => "",
         }
@@ -95,13 +114,14 @@ impl Provider {
         matches!(self, Provider::Local)
     }
 
-    pub const ALL: [Provider; 7] = [
+    pub const ALL: [Provider; 8] = [
         Provider::Groq,
         Provider::Ollama,
         Provider::OllamaCloud,
         Provider::Gemini,
         Provider::DeepSeek,
         Provider::Custom,
+        Provider::ChatGpt,
         Provider::Local,
     ];
 }

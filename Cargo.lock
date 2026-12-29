@@ -2828,6 +2828,7 @@ dependencies = [
  "parakeet-rs",
  "reqwest",
  "rfd",
+ "ring",
  "rustfft",
  "serde",
  "serde_json",

@@ -190,6 +190,10 @@ pub struct App {
     provider_models: HashMap<Provider, Vec<String>>,
     /// Идущее чтение списка моделей.
     model_fetch: Option<ModelFetch>,
+    /// Кто вошёл в ChatGPT: `None` — ещё не прочитано из связки ключей.
+    chatgpt_account: Option<Option<String>>,
+    /// Идущий вход, выход или чтение входа ChatGPT.
+    chatgpt_job: Option<Receiver<Result<Option<String>, String>>>,
     /// Ключи поставщиков в полях ввода.
     provider_keys: HashMap<Provider, String>,
     voice_enrollment: Option<Receiver<Result<Vec<f32>, String>>>,
@@ -358,6 +362,8 @@ impl App {
             editing_action: None,
             provider_models: HashMap::new(),
             model_fetch: None,
+            chatgpt_account: None,
+            chatgpt_job: None,
             provider_keys: HashMap::new(),
             voice_enrollment: None,
             learning: None,
@@ -1743,7 +1749,7 @@ impl App {
                     .width(220.0)
                     .selected_text(provider.label())
                     .show_ui(ui, |ui| {
-                        for p in Provider::ALL.into_iter().filter(|p| *p != Provider::Local) {
+                        for p in Provider::ALL.into_iter().filter(|p| p.transcribes()) {
                             ui.selectable_value(&mut provider, p, p.label());
                         }
                     });
@@ -2290,11 +2296,102 @@ impl App {
         let cfg = self.cfg.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let key = key.unwrap_or_else(|| cfg.key_for(provider.key_account()));
-            let _ = tx.send(providers::list_models(&base_url, &key).map_err(|e| e.to_string()));
+            let models = if provider.signs_in() {
+                crate::chatgpt::list_models()
+            } else {
+                let key = key.unwrap_or_else(|| cfg.key_for(provider.key_account()));
+                providers::list_models(&base_url, &key)
+            };
+            let _ = tx.send(models.map_err(|e| e.to_string()));
         });
         self.model_fetch = Some((provider, FetchKind::Models, rx));
         self.toast(format!("Читаю модели с {}…", provider.label()));
+    }
+
+    /// Вход в ChatGPT вместо ключа: кто вошёл, кнопки входа и выхода.
+    fn ui_chatgpt_account(&mut self, ui: &mut egui::Ui) {
+        let polled = self.chatgpt_job.as_ref().map(|rx| rx.try_recv());
+        match polled {
+            Some(Ok(Ok(account))) => {
+                if let Some(who) = &account {
+                    self.toast(format!("ChatGPT: {who}"));
+                }
+                self.chatgpt_account = Some(account);
+                self.chatgpt_job = None;
+            }
+            Some(Ok(Err(e))) => {
+                self.toast(format!("ChatGPT: {e}"));
+                self.chatgpt_job = None;
+                // После неудачи перечитываем, что на самом деле сохранено.
+                self.chatgpt_account = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.chatgpt_job = None;
+                self.chatgpt_account = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) | None => {}
+        }
+        if self.chatgpt_account.is_none() && self.chatgpt_job.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::chatgpt::account().map_err(|e| e.to_string()));
+            });
+            self.chatgpt_job = Some(rx);
+        }
+
+        let busy = self.chatgpt_job.is_some();
+        let mut sign_in = false;
+        let mut sign_out = false;
+        let mut cancel = false;
+        match &self.chatgpt_account {
+            None => {
+                ui.label("Читаю вход в ChatGPT...");
+            }
+            Some(Some(who)) => {
+                ui.horizontal(|ui| {
+                    ui.label(format!("ChatGPT: {who}"));
+                    sign_out = ui.add_enabled(!busy, egui::Button::new("Выйти")).clicked();
+                });
+            }
+            Some(None) => {
+                ui.horizontal(|ui| {
+                    sign_in = ui
+                        .add_enabled(!busy, egui::Button::new("Продолжить с ChatGPT"))
+                        .clicked();
+                    if busy {
+                        ui.label("Жду ответа из браузера...");
+                        cancel = ui.button("Отменить вход").clicked();
+                    }
+                });
+                ui.weak(
+                    "Откроется страница OpenAI в браузере. Ключ не нужен: тратится \
+                     лимит вашей подписки ChatGPT Plus или Pro.",
+                );
+            }
+        }
+        ui.weak(
+            "Сколько LLM-dict тратит из плана, видно и ограничивается в ChatGPT: \
+             «Настройки» → «Использование».",
+        );
+        if busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+
+        if cancel {
+            crate::chatgpt::cancel_sign_in();
+        }
+        if sign_in || sign_out {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = if sign_in {
+                    crate::chatgpt::sign_in().map(Some)
+                } else {
+                    crate::chatgpt::sign_out().map(|()| None)
+                };
+                let _ = tx.send(result.map_err(|e| e.to_string()));
+            });
+            self.chatgpt_job = Some(rx);
+        }
     }
 
     /// Ключ поставщика: поле, кнопка сохранения и ссылка, где его взять.
@@ -3022,15 +3119,20 @@ impl App {
                     self.fetch_models(&endpoint);
                 }
             });
-            ui.weak(
-                "Список моделей у части поставщиков отдаётся без ключа, поэтому \
-                 успешное чтение ещё не значит, что ключ рабочий — для этого есть \
-                 отдельная проверка ниже.",
-            );
+            if provider.signs_in() {
+                ui.add_space(4.0);
+                self.ui_chatgpt_account(ui);
+            } else {
+                ui.weak(
+                    "Список моделей у части поставщиков отдаётся без ключа, поэтому \
+                     успешное чтение ещё не значит, что ключ рабочий — для этого есть \
+                     отдельная проверка ниже.",
+                );
 
-            ui.add_space(4.0);
-            let endpoint = self.cfg.actions[pos].endpoint.clone();
-            self.ui_provider_key(ui, &endpoint);
+                ui.add_space(4.0);
+                let endpoint = self.cfg.actions[pos].endpoint.clone();
+                self.ui_provider_key(ui, &endpoint);
+            }
         }
 
         // --- промпт и вывод ---

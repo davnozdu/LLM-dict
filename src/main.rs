@@ -8,6 +8,7 @@ mod audio;
 mod autostart;
 mod beam;
 mod binding;
+mod chatgpt;
 mod clipboard;
 mod config;
 mod config_writer;
