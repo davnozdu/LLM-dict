@@ -43,6 +43,8 @@ const CALLBACK: &str = "/auth/callback";
 /// Порт из примера OpenAI. Занят — берём любой свободный: меняться может
 /// только порт, схема, узел и путь обязаны совпадать.
 const PORT: u16 = 1455;
+/// Где пользователь видит и ограничивает расход плана.
+pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 /// Запись в связке ключей.
 const ACCOUNT: &str = "chatgpt_plan";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -341,13 +343,35 @@ fn apply_tokens(session: &mut Session, tokens: &Value) -> Result<()> {
     Ok(())
 }
 
+/// С чем начинать вход. Другой аккаунт — новая регистрация у OpenAI, но
+/// идентификатор машины прежний: она та же самая.
+fn starting_point(saved: &Session, other_account: bool) -> Session {
+    if other_account {
+        Session {
+            host: saved.host.clone(),
+            ..Session::default()
+        }
+    } else {
+        saved.clone()
+    }
+}
+
+/// Помнит ли приложение прежний аккаунт. Замок занят — отвечает «нет»:
+/// вопрос задаёт окно, ждать обновления токена ему нельзя.
+pub fn remembers_account() -> bool {
+    STATE
+        .try_lock()
+        .is_ok_and(|slot| slot.as_ref().is_some_and(|s| !s.client.is_empty()))
+}
+
 /// Полный вход: браузер, согласие, обмен кода, проверка ID-токена.
-/// Возвращает почту вошедшего.
-pub fn sign_in() -> Result<String> {
+/// Возвращает почту вошедшего. `other_account` забывает прежний аккаунт,
+/// но только если новый вход удался.
+pub fn sign_in(other_account: bool) -> Result<String> {
     CANCEL.store(false, Ordering::SeqCst);
     let before = {
         let mut slot = STATE.lock().unwrap();
-        loaded(&mut slot)?.clone()
+        starting_point(loaded(&mut slot)?, other_account)
     };
     let host = if before.host.is_empty() {
         let host = new_host_id()?;
@@ -447,7 +471,7 @@ pub fn sign_in() -> Result<String> {
         bail!("ChatGPT не сообщил, кто вошёл");
     }
     if !known.is_empty() && !before.sub.is_empty() && before.sub != sub {
-        bail!("вы вошли другим аккаунтом ChatGPT, чем в прошлый раз — войдите тем же");
+        bail!("вы вошли другим аккаунтом ChatGPT, чем в прошлый раз — нажмите «Войти другим аккаунтом»");
     }
     let granted = tokens["scope"]
         .as_str()
@@ -973,6 +997,23 @@ mod tests {
         assert_eq!(uuid.len(), 36);
         assert_eq!(&uuid[14..15], "4");
         assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
+    }
+
+    #[test]
+    fn другой_аккаунт_регистрируется_заново_на_той_же_машине() {
+        let saved = Session {
+            host: "urn:uuid:1".into(),
+            client: "oaiapp_1".into(),
+            sub: "user-1".into(),
+            id_token: "jwt".into(),
+            ..Session::default()
+        };
+        let same = starting_point(&saved, false);
+        assert_eq!(same.client, "oaiapp_1");
+        assert_eq!(same.sub, "user-1");
+        let other = starting_point(&saved, true);
+        assert_eq!(other.host, "urn:uuid:1");
+        assert!(other.client.is_empty() && other.sub.is_empty() && other.id_token.is_empty());
     }
 
     #[test]

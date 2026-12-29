@@ -2309,12 +2309,21 @@ impl App {
     }
 
     /// Вход в ChatGPT вместо ключа: кто вошёл, кнопки входа и выхода.
-    fn ui_chatgpt_account(&mut self, ui: &mut egui::Ui) {
+    fn ui_chatgpt_account(&mut self, ui: &mut egui::Ui, endpoint: &Endpoint) {
         let polled = self.chatgpt_job.as_ref().map(|rx| rx.try_recv());
         match polled {
             Some(Ok(Ok(account))) => {
                 if let Some(who) = &account {
                     self.toast(format!("ChatGPT: {who}"));
+                    // Набор моделей зависит от аккаунта: без списка выбрать
+                    // модель нельзя, поэтому читаем его сразу после входа.
+                    if self.model_fetch.is_none()
+                        && !self.provider_models.contains_key(&endpoint.provider)
+                    {
+                        self.fetch_models(endpoint);
+                    }
+                } else {
+                    self.provider_models.remove(&endpoint.provider);
                 }
                 self.chatgpt_account = Some(account);
                 self.chatgpt_job = None;
@@ -2341,6 +2350,7 @@ impl App {
 
         let busy = self.chatgpt_job.is_some();
         let mut sign_in = false;
+        let mut other_account = false;
         let mut sign_out = false;
         let mut cancel = false;
         match &self.chatgpt_account {
@@ -2358,6 +2368,9 @@ impl App {
                     sign_in = ui
                         .add_enabled(!busy, egui::Button::new("Продолжить с ChatGPT"))
                         .clicked();
+                    if !busy && crate::chatgpt::remembers_account() {
+                        other_account = ui.button("Войти другим аккаунтом").clicked();
+                    }
                     if busy {
                         ui.label("Жду ответа из браузера...");
                         cancel = ui.button("Отменить вход").clicked();
@@ -2369,10 +2382,12 @@ impl App {
                 );
             }
         }
-        ui.weak(
-            "Сколько LLM-dict тратит из плана, видно и ограничивается в ChatGPT: \
-             «Настройки» → «Использование».",
-        );
+        if ui
+            .link("Расход плана и недельный лимит для LLM-dict")
+            .clicked()
+        {
+            let _ = open::that(crate::chatgpt::USAGE_URL);
+        }
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
@@ -2380,13 +2395,13 @@ impl App {
         if cancel {
             crate::chatgpt::cancel_sign_in();
         }
-        if sign_in || sign_out {
+        if sign_in || other_account || sign_out {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let result = if sign_in {
-                    crate::chatgpt::sign_in().map(Some)
-                } else {
+                let result = if sign_out {
                     crate::chatgpt::sign_out().map(|()| None)
+                } else {
+                    crate::chatgpt::sign_in(other_account).map(Some)
                 };
                 let _ = tx.send(result.map_err(|e| e.to_string()));
             });
@@ -3103,7 +3118,11 @@ impl App {
                     let current = self.cfg.actions[pos].endpoint.model.clone();
                     egui::ComboBox::from_id_salt(format!("model-{id}"))
                         .width(240.0)
-                        .selected_text(current)
+                        .selected_text(if current.is_empty() {
+                            "выберите модель".to_string()
+                        } else {
+                            current
+                        })
                         .show_ui(ui, |ui| {
                             for m in &known {
                                 ui.selectable_value(
@@ -3121,7 +3140,8 @@ impl App {
             });
             if provider.signs_in() {
                 ui.add_space(4.0);
-                self.ui_chatgpt_account(ui);
+                let endpoint = self.cfg.actions[pos].endpoint.clone();
+                self.ui_chatgpt_account(ui, &endpoint);
             } else {
                 ui.weak(
                     "Список моделей у части поставщиков отдаётся без ключа, поэтому \
