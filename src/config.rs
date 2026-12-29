@@ -296,6 +296,8 @@ pub struct GeneralConfig {
     /// Сколько последних записей показывать в списке и листать по кругу.
     /// К поиску не относится: он идёт по всей сохранённой истории.
     pub clipboard_recent: usize,
+    /// Буфер общий с телефоном. Сама ссылка лежит там же, где ключи.
+    pub clipboard_shared: bool,
     /// Проверять обновления при запуске.
     pub check_updates: bool,
     /// Не пропускать обычную клавишу сочетания дальше в систему.
@@ -348,6 +350,7 @@ impl Default for GeneralConfig {
             paste_last_hotkey: Binding::new(Vec::new()),
             clipboard_mode: ClipboardMode::List,
             clipboard_recent: 10,
+            clipboard_shared: false,
             check_updates: true,
             swallow_hotkey: true,
             actions_initialised: false,
@@ -469,6 +472,9 @@ impl Config {
             .map(|p| p.key_account().to_string())
             .collect();
         accounts.extend(self.provider_keys.keys().cloned());
+        if self.general.clipboard_shared {
+            accounts.insert(crate::shared_clipboard::ACCOUNT.to_string());
+        }
         let mut keys = Vec::new();
         for account in accounts {
             let key = if self.general.key_in_config {

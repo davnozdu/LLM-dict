@@ -68,6 +68,39 @@ pub fn read_clipboard() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
+/// Программа пометила содержимое буфера как пароль или временное: договорённость
+/// менеджеров паролей, nspasteboard.org.
+pub fn clipboard_is_secret() -> bool {
+    use objc2::{class, msg_send};
+    objc2::rc::autoreleasepool(|_| unsafe {
+        is_secret(msg_send![class!(NSPasteboard), generalPasteboard])
+    })
+}
+
+/// `pb` — указатель на `NSPasteboard` или ноль.
+unsafe fn is_secret(pb: *mut objc2::runtime::AnyObject) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::NSString;
+    const MARKS: [&str; 3] = [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+        "com.agilebits.onepassword",
+    ];
+    if pb.is_null() {
+        return false;
+    }
+    let types: *mut AnyObject = msg_send![pb, types];
+    if types.is_null() {
+        return false;
+    }
+    MARKS.iter().any(|mark| {
+        let mark = NSString::from_str(mark);
+        let found: bool = msg_send![types, containsObject: &*mark];
+        found
+    })
+}
+
 pub fn write_clipboard(text: &str) -> Result<()> {
     let _lock = PASTEBOARD.lock().unwrap();
     write_unlocked(text)?;
@@ -232,7 +265,33 @@ pub fn play_sound(name: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::owns_change;
+    use super::{clipboard_is_secret, is_secret, owns_change};
+
+    /// На отдельном буфере, чтобы не трогать тот, которым пользуются.
+    #[test]
+    fn passwords_are_recognised() {
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send};
+        use objc2_foundation::NSString;
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+            let put = |kind: &str| {
+                let _: isize = msg_send![pb, clearContents];
+                let text = NSString::from_str("текст");
+                for kind in ["public.utf8-plain-text", kind] {
+                    let kind = NSString::from_str(kind);
+                    let _: bool = msg_send![pb, setString: &*text, forType: &*kind];
+                }
+            };
+            put("com.example.other");
+            assert!(!is_secret(pb));
+            put("org.nspasteboard.ConcealedType");
+            assert!(is_secret(pb));
+            let _: () = msg_send![pb, releaseGlobally];
+            assert!(!is_secret(std::ptr::null_mut()));
+        });
+        clipboard_is_secret();
+    }
 
     #[test]
     fn restore_only_our_unchanged_pasteboard() {

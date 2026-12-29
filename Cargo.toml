@@ -1,6 +1,6 @@
 [package]
 name = "llm-dict"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Диктовка через LLM: горячая клавиша, распознавание речи в облаке, вставка под курсором"
@@ -31,6 +31,12 @@ log = "0.4"
 # Вход через ChatGPT: проверка подписи ID-токена OpenAI (RS256) и случайные
 # значения для PKCE. Та же версия уже стоит в сборке как зависимость rustls.
 ring = "0.17"
+# Общий буфер обмена с телефоном: соединение с посредником и код для камеры.
+# rustls и корневые сертификаты те же, что уже стоят в сборке ради reqwest.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+webpki-roots = "1"
+qrcode = { version = "0.15", default-features = false }
 
 # Локальное распознавание. onnxruntime для parakeet линкуется статически —
 # отдельных библиотек в бандл класть не нужно.

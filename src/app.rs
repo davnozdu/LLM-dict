@@ -136,6 +136,9 @@ pub struct App {
     autostart_on: bool,
     filter: HistoryFilter,
     toast: Option<(String, Instant)>,
+    clipboard_link_input: String,
+    /// Код со ссылкой общего буфера, пока его показывают.
+    clipboard_code: Option<(usize, Vec<bool>)>,
     perms: Arc<Perms>,
     /// Имя микрофона: спрашивать его у CoreAudio каждый кадр стоит ~2 мс.
     device_name: Option<String>,
@@ -330,6 +333,8 @@ impl App {
             autostart_on: autostart::is_enabled(),
             filter: HistoryFilter::All,
             toast: None,
+            clipboard_link_input: String::new(),
+            clipboard_code: None,
             perms: Perms::new(),
             device_name: None,
             device_checked: long_ago(10),
@@ -1641,6 +1646,9 @@ impl App {
                     "старые записи удаляются сами"
                 });
             });
+
+            ui.add_space(8.0);
+            self.ui_shared_clipboard(ui);
 
             ui.add_space(12.0);
             ui.separator();
@@ -3533,6 +3541,85 @@ impl App {
         }
     }
 
+    /// Общий буфер с телефоном: ссылка, состояние и код для камеры.
+    fn ui_shared_clipboard(&mut self, ui: &mut egui::Ui) {
+        use crate::shared_clipboard::{qr, Link, Status, ACCOUNT};
+        ui.label("Общий буфер с телефоном");
+        let sharing = self.shared.sharing.clone();
+        let Some(link) = sharing.link() else {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.clipboard_link_input)
+                        .password(true)
+                        .hint_text("dictator://clipboard/…")
+                        .desired_width(260.0),
+                );
+                let link = Link::parse(&self.clipboard_link_input);
+                let clicked = ui
+                    .add_enabled(link.is_some(), egui::Button::new("Подключить"))
+                    .clicked();
+                if let Some(link) = link.filter(|_| clicked) {
+                    match self.cfg.set_key_for(ACCOUNT, &link.to_string()) {
+                        Ok(()) => {
+                            self.cfg.general.clipboard_shared = true;
+                            self.clipboard_link_input.clear();
+                            self.clipboard_code = qr(&link.to_string()).ok();
+                            sharing.join(Some(link));
+                        }
+                        Err(e) => self.toast(format!("Не сохранить ссылку: {e}")),
+                    }
+                }
+            });
+            ui.weak(
+                "Скопированное на компьютере появляется в клавиатуре Dictator и наоборот. \
+                 Записи шифруются ключом из ссылки, посредник прочитать их не может. \
+                 Пароли из менеджеров паролей не передаются.",
+            );
+            return;
+        };
+        let green = egui::Color32::from_rgb(70, 160, 90);
+        let orange = egui::Color32::from_rgb(220, 130, 40);
+        match sharing.status() {
+            Status::Connected => ui.colored_label(green, "Подключён"),
+            Status::Off | Status::Connecting => ui.weak("Подключается…"),
+            Status::Unreachable(e) => ui.colored_label(orange, format!("Нет связи: {e}")),
+            Status::Refused => ui.colored_label(
+                orange,
+                "Ссылка больше не действует. Отключите буфер и вставьте новую.",
+            ),
+        };
+        ui.horizontal(|ui| {
+            let shown = self.clipboard_code.is_some();
+            let label = if shown {
+                "Скрыть код"
+            } else {
+                "Показать код для телефона"
+            };
+            if ui.button(label).clicked() {
+                self.clipboard_code = if shown { None } else { qr(&link).ok() };
+            }
+            if ui.button("Отключить").clicked() {
+                sharing.join(None);
+                self.clipboard_code = None;
+                self.cfg.general.clipboard_shared = false;
+                if let Err(e) = self.cfg.set_key_for(ACCOUNT, "") {
+                    self.toast(format!("Не удалить ссылку: {e}"));
+                }
+            }
+        });
+        if let Some((side, dark)) = &self.clipboard_code {
+            ui.weak(
+                "Наведите камеру телефона и откройте ссылку в Dictator. Если камера показывает \
+                 её просто текстом, скопируйте его и откройте в Dictator «Буфер обмена» → \
+                 «Общий буфер обмена». Не показывайте код другим: по нему можно читать всё, \
+                 что вы копируете.",
+            );
+            paint_code(ui, *side, dark);
+        }
+        // Состояние меняется в другом потоке.
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+
     fn ui_clipboard(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -3948,6 +4035,33 @@ fn perm_row(ui: &mut egui::Ui, name: &str, status: permissions::Status, hint: &s
         ui.weak(format!("— {}", status.label()));
     });
     ui.weak(hint);
+}
+
+/// Клетки рисуются по целым пикселям и на белом с полями: иначе камера код не
+/// читает, особенно в тёмной теме.
+fn paint_code(ui: &mut egui::Ui, side: usize, dark: &[bool]) {
+    const MARGIN: usize = 4;
+    let pixel = 1.0 / ui.ctx().pixels_per_point();
+    let cell = (5.0 / pixel).round() * pixel;
+    let size = (side + 2 * MARGIN) as f32 * cell;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let origin = egui::pos2(
+        (rect.min.x / pixel).round() * pixel,
+        (rect.min.y / pixel).round() * pixel,
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
+    for (i, _) in dark.iter().enumerate().filter(|(_, dark)| **dark) {
+        let at = egui::vec2(
+            (i % side + MARGIN) as f32 * cell,
+            (i / side + MARGIN) as f32 * cell,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(origin + at, egui::vec2(cell, cell)),
+            0.0,
+            egui::Color32::BLACK,
+        );
+    }
 }
 
 fn labeled(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui)) {

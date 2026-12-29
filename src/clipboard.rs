@@ -4,6 +4,7 @@
 //! что туда попадает. Хранится с ротацией по дням: буфер копит переписку и
 //! рабочие заметки, и держать это вечно ни к чему.
 
+use crate::shared_clipboard::{Clip, Sharing};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
@@ -160,8 +161,40 @@ fn prune(entries: &mut Vec<Arc<Entry>>, days: u32) {
     }
 }
 
-/// Следит за буфером обмена и пополняет историю.
-pub fn spawn(history: Arc<History>) {
+/// Принимает скопированное на телефоне: всё попадает в историю, а последнее —
+/// в буфер, если здесь с тех пор ничего не копировали.
+pub fn receive(history: &History, sharing: &Sharing, clips: Vec<Clip>) {
+    let latest = clips.iter().max_by_key(|c| c.at).cloned();
+    if history.enabled.load(Ordering::Relaxed) {
+        let mut entries = history.entries.lock().unwrap();
+        for clip in clips {
+            if clip.text.trim().is_empty() || clip.text.len() > MAX_ENTRY_BYTES {
+                continue;
+            }
+            let entry = Entry {
+                at: DateTime::from_timestamp_millis(clip.at)
+                    .map_or_else(Local::now, |at| at.with_timezone(&Local)),
+                text: clip.text,
+                source: Some(clip.device),
+                app_id: None,
+                app_path: None,
+            };
+            let _ = append(&entry);
+            let place = entries.partition_point(|e| e.at > entry.at);
+            entries.insert(place, Arc::new(entry));
+        }
+        entries.truncate(MAX_IN_MEMORY);
+    }
+    if let Some(clip) = latest.filter(|c| c.at > sharing.copied_at()) {
+        if let Err(e) = crate::insert::write_clipboard(&clip.text) {
+            log::warn!("не положить в буфер запись с телефона: {e}");
+        }
+    }
+}
+
+/// Следит за буфером обмена, пополняет историю и передаёт скопированное на
+/// телефон.
+pub fn spawn(history: Arc<History>, sharing: Arc<Sharing>) {
     std::thread::spawn(move || {
         let mut last_change = crate::insert::pasteboard_change_count();
         // Ротация раз в час: чаще незачем, а на старте важно подчистить.
@@ -183,7 +216,8 @@ pub fn spawn(history: Arc<History>) {
                 next_rotate = std::time::Instant::now() + std::time::Duration::from_secs(3600);
             }
 
-            if !history.enabled.load(Ordering::Relaxed) {
+            let remember = history.enabled.load(Ordering::Relaxed);
+            if !remember && !sharing.is_on() {
                 last_change = crate::insert::pasteboard_change_count();
                 continue;
             }
@@ -201,6 +235,15 @@ pub fn spawn(history: Arc<History>) {
             }
             // Своё же не запоминаем.
             if crate::insert::is_our_change(change) {
+                continue;
+            }
+            // Ссылка общего буфера открывает всё, что копируют: ей не место ни в
+            // истории, ни на других устройствах.
+            if text.contains(crate::shared_clipboard::PREFIX) {
+                continue;
+            }
+            sharing.copied(&text, crate::insert::clipboard_is_secret());
+            if !remember {
                 continue;
             }
 

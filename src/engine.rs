@@ -85,6 +85,8 @@ pub struct Shared {
     pub clipboard_requested: AtomicBool,
     /// История буфера обмена.
     pub clipboard: Arc<crate::clipboard::History>,
+    /// Общий буфер обмена с телефоном.
+    pub sharing: Arc<crate::shared_clipboard::Sharing>,
     /// Локальная языковая модель.
     ///
     /// Лежит здесь, а не в потоке диктовки, потому что действия по горячей
@@ -107,7 +109,13 @@ impl Shared {
             config.general.clipboard_history,
             config.general.clipboard_days,
         );
-        crate::clipboard::spawn(clipboard.clone());
+        let sharing = {
+            let history = clipboard.clone();
+            crate::shared_clipboard::Sharing::new(move |sharing, clips| {
+                crate::clipboard::receive(&history, sharing, clips);
+            })
+        };
+        crate::clipboard::spawn(clipboard.clone(), sharing.clone());
         let load_error = config.load_error.clone();
         if let Err(e) = history::rotate(config.general.history_days) {
             log::warn!("не обновить срок хранения истории: {e}");
@@ -131,6 +139,7 @@ impl Shared {
             wake: Mutex::new(None),
             clipboard_requested: AtomicBool::new(false),
             clipboard,
+            sharing,
             llm: Mutex::new(crate::local_llm::LocalLlm::default()),
         });
 
@@ -146,6 +155,12 @@ impl Shared {
                 let key = cfg.key_for(account);
                 shared.set_key_if_unchanged(account, key, gen);
                 shared.key_loaded.store(true, Ordering::Release);
+                if cfg.general.clipboard_shared {
+                    let link = cfg.key_for(crate::shared_clipboard::ACCOUNT);
+                    shared
+                        .sharing
+                        .join(crate::shared_clipboard::Link::parse(&link));
+                }
             });
         }
 

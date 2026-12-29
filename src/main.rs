@@ -40,6 +40,7 @@ mod providers;
 mod quality;
 mod samples;
 mod server;
+mod shared_clipboard;
 mod stt;
 mod text_guard;
 mod theme;
